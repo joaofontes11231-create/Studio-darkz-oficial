@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: bot-vendas
+    runtime: python
+    plan: starter            # precisa ser pago: o gratuito dorme e o bot cai
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /health
+    disk:
+      name: dados
+      mountPath: /data       # o banco (vendas, produtos, cupons) fica aqui e não se perde
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DB_PATH
+        value: /data/loja.db
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: MP_ACCESS_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: DASH_PASSWORD
+        sync: false
+      - key: GUILD_ID
+        sync: false
+      - key: LOG_CHANNEL_ID
+        sync: false
