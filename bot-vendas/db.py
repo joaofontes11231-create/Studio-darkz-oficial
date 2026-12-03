@@ -4,7 +4,7 @@ import datetime
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("America/Sao_Paulo")
-DB_PATH = os.getenv("DB_PATH", "loja.db")
+DB_PATH = ((os.getenv("DB_PATH") or "loja.db").split() or ["loja.db"])[0]
 try:
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     open(DB_PATH, "a").close()
@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS produtos(
     ativo INTEGER DEFAULT 1,
     multiplo INTEGER DEFAULT 0,   -- 1 = cliente pode comprar varias unidades (+/-)
     max_qtd INTEGER DEFAULT 10,
-    cargo_id INTEGER DEFAULT 0     -- cargo dado ao comprador (0 = nenhum)
+    cargo_id INTEGER DEFAULT 0,    -- cargo dado ao comprador (0 = nenhum)
+    imagem TEXT DEFAULT ''         -- URL da imagem do produto
 );
 CREATE TABLE IF NOT EXISTS vendas(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,6 +83,7 @@ _add_col("produtos", "custo", "REAL DEFAULT 0")
 _add_col("produtos", "multiplo", "INTEGER DEFAULT 0")
 _add_col("produtos", "max_qtd", "INTEGER DEFAULT 10")
 _add_col("produtos", "cargo_id", "INTEGER DEFAULT 0")
+_add_col("produtos", "imagem", "TEXT DEFAULT ''")
 _add_col("vendas", "qtd", "INTEGER DEFAULT 1")
 for c, d in [("produto_nome", "TEXT DEFAULT ''"), ("custo", "REAL DEFAULT 0"),
              ("taxa", "REAL DEFAULT 0"), ("cupom", "TEXT"), ("desconto", "REAL DEFAULT 0")]:
