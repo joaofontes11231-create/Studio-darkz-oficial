@@ -12,8 +12,11 @@ from db import db, TZ, PAGO, resumo, inicio_dia, get_config, set_config
 
 _get_categorias = lambda: []
 _get_cargos = lambda: []
+_get_canais = lambda: []
+_enviar = None
+URL_RE = re.compile(r"^https?://\S{3,490}$")
 
-PASSWORD = os.getenv("DASH_PASSWORD", "")
+PASSWORD = (os.getenv("DASH_PASSWORD") or "").strip()
 SECRET = (os.getenv("DASH_SECRET") or PASSWORD).encode()
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 _tentativas = {}  # ip -> (contagem, inicio)
@@ -159,13 +162,16 @@ async def produtos_add(request):
         multiplo = int(bool(d.get("multiplo")))
         max_qtd = int(d.get("max_qtd") or 10)
         cargo_id = int(d.get("cargo_id") or 0)
+        imagem = str(d.get("imagem") or "").strip()
     except (KeyError, ValueError, TypeError):
         return err("Dados inválidos.")
     if not nome or not entrega or preco <= 0 or custo < 0 or not 1 <= max_qtd <= 100:
         return err("Preencha nome, entrega e um preço maior que zero (máx. de unidades: 1 a 100).")
+    if imagem and not URL_RE.match(imagem):
+        return err("URL da imagem inválida (precisa começar com http:// ou https://).")
     cur = db.execute(
-        "INSERT INTO produtos(nome,preco,custo,descricao,entrega,multiplo,max_qtd,cargo_id) VALUES(?,?,?,?,?,?,?,?)",
-        (nome, preco, custo, str(d.get("descricao") or "").strip(), entrega, multiplo, max_qtd, cargo_id),
+        "INSERT INTO produtos(nome,preco,custo,descricao,entrega,multiplo,max_qtd,cargo_id,imagem) VALUES(?,?,?,?,?,?,?,?,?)",
+        (nome, preco, custo, str(d.get("descricao") or "").strip(), entrega, multiplo, max_qtd, cargo_id, imagem),
     )
     db.commit()
     return web.json_response({"id": cur.lastrowid})
@@ -175,7 +181,8 @@ async def produtos_edit(request):
     pid = int(request.match_info["id"])
     d = await body(request)
     conv = {"nome": str, "descricao": str, "entrega": str, "preco": float, "custo": float,
-            "ativo": lambda x: int(bool(x)), "multiplo": lambda x: int(bool(x)), "max_qtd": int, "cargo_id": lambda x: int(x or 0)}
+            "ativo": lambda x: int(bool(x)), "multiplo": lambda x: int(bool(x)), "max_qtd": int, "cargo_id": lambda x: int(x or 0),
+            "imagem": lambda x: str(x or "").strip()}
     campos = {}
     try:
         for k, f in conv.items():
@@ -187,6 +194,8 @@ async def produtos_edit(request):
         return err("Preço inválido.")
     if "max_qtd" in campos and not 1 <= campos["max_qtd"] <= 100:
         return err("Máximo de unidades: 1 a 100.")
+    if campos.get("imagem") and not URL_RE.match(campos["imagem"]):
+        return err("URL da imagem inválida (precisa começar com http:// ou https://).")
     if not campos:
         return err("Nada para alterar.")
     sets = ", ".join(f"{k}=?" for k in campos)
@@ -262,12 +271,46 @@ async def config_put(request):
     return web.json_response({"ok": True})
 
 
+async def canais_list(request):
+    return web.json_response(_get_canais())
+
+
+async def enviar(request):
+    d = await body(request)
+    canal_id = str(d.get("canal_id") or "")
+    modo = d.get("modo")
+    titulo = str(d.get("titulo") or "").strip()[:256]
+    texto = str(d.get("texto") or "").strip()[:2000]
+    imagem = str(d.get("imagem") or "").strip()
+    if not canal_id.isdigit():
+        return err("Escolha o canal.")
+    if modo not in ("painel", "produtos"):
+        return err("Modo inválido.")
+    if imagem and not URL_RE.match(imagem):
+        return err("URL da imagem inválida (precisa começar com http:// ou https://).")
+    try:
+        ids = [int(x) for x in (d.get("produtos") or [])]
+    except (ValueError, TypeError):
+        return err("Produtos inválidos.")
+    if _enviar is None:
+        return err("O bot ainda está conectando. Tente de novo em instantes.", 503)
+    try:
+        n = await _enviar(int(canal_id), modo, titulo, texto, imagem, ids)
+    except ValueError as e:
+        return err(str(e))
+    return web.json_response({"ok": True, "enviados": n})
+
+
 async def cargos_list(request):
     return web.json_response(_get_cargos())
 
 
-def make_app(get_categorias=None, get_cargos=None) -> web.Application:
-    global _get_categorias, _get_cargos
+def make_app(get_categorias=None, get_cargos=None, get_canais=None, enviar_cb=None) -> web.Application:
+    global _get_categorias, _get_cargos, _get_canais, _enviar
+    if get_canais:
+        _get_canais = get_canais
+    if enviar_cb:
+        _enviar = enviar_cb
     if get_categorias:
         _get_categorias = get_categorias
     if get_cargos:
@@ -289,6 +332,8 @@ def make_app(get_categorias=None, get_cargos=None) -> web.Application:
         web.put("/api/cupons/{codigo}", cupons_toggle),
         web.delete("/api/cupons/{codigo}", cupons_del),
         web.get("/api/cargos", cargos_list),
+        web.get("/api/canais", canais_list),
+        web.post("/api/enviar", enviar),
         web.get("/api/config", config_get),
         web.put("/api/config", config_put),
     ])
