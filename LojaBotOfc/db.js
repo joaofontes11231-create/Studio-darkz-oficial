@@ -1,8 +1,22 @@
 const Database = require('better-sqlite3');
 const fs = require('fs');
-const dir = process.env.DATA_DIR || './data';
-fs.mkdirSync(dir + '/uploads', { recursive: true });
-const db = new Database(dir + '/loja2.db');
+const path = require('path');
+
+const defaultDir = path.join(__dirname, 'data');
+let dir = process.env.DATA_DIR || defaultDir;
+
+try {
+  fs.mkdirSync(path.join(dir, 'uploads'), { recursive: true });
+} catch (err) {
+  if (err.code === 'EACCES' && dir !== defaultDir) {
+    dir = defaultDir;
+    fs.mkdirSync(path.join(dir, 'uploads'), { recursive: true });
+  } else {
+    throw err;
+  }
+}
+
+const db = new Database(path.join(dir, 'loja2.db'));
 db.pragma('journal_mode = WAL');
 db.exec(`
 CREATE TABLE IF NOT EXISTS categories(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, emoji TEXT DEFAULT '📦', active INTEGER DEFAULT 1);
