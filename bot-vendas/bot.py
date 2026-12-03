@@ -14,12 +14,28 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-TOKEN = os.getenv("DISCORD_TOKEN")
-MP_TOKEN = os.getenv("MP_ACCESS_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-LOG_CHANNEL_ID = int(os.getenv("LOG_CHANNEL_ID", "0"))
-GUILD_ID = int(os.getenv("GUILD_ID", "0"))
-TAXA_MP = float(os.getenv("TAXA_MP", "0.99"))  # % que o Mercado Pago cobra no PIX
+def _env(nome, padrao=""):
+    """Pega só o 1º pedaço do valor (ignora texto de comentário colado por engano)."""
+    p = (os.getenv(nome) or "").strip().split()
+    return p[0] if p else padrao
+
+
+def _env_int(nome):
+    m = re.search(r"\d+", os.getenv(nome) or "")
+    return int(m.group()) if m else 0
+
+
+def _env_float(nome, padrao):
+    m = re.search(r"\d+(?:[.,]\d+)?", os.getenv(nome) or "")
+    return float(m.group().replace(",", ".")) if m else padrao
+
+
+TOKEN = _env("DISCORD_TOKEN")
+MP_TOKEN = _env("MP_ACCESS_TOKEN")
+OWNER_ID = _env_int("OWNER_ID")
+LOG_CHANNEL_ID = _env_int("LOG_CHANNEL_ID")
+GUILD_ID = _env_int("GUILD_ID")
+TAXA_MP = _env_float("TAXA_MP", 0.99)  # % que o Mercado Pago cobra no PIX
 MINUTOS_EXPIRAR = 15
 
 _faltando = [n for n, v in [("DISCORD_TOKEN", TOKEN), ("MP_ACCESS_TOKEN", MP_TOKEN), ("OWNER_ID", OWNER_ID)] if not v]
@@ -515,7 +531,7 @@ async def on_error(interaction: discord.Interaction, error: app_commands.AppComm
                        cargo="Cargo dado ao comprador")
 @so_dono()
 async def produto_add(i: discord.Interaction, nome: str, preco: float, entrega: str, descricao: str = "",
-                      custo: float = 0, multiplo: bool = False, max_qtd: app_commands.Range[int, 1, 100] = 10,
+                      custo: float = 0.0, multiplo: bool = False, max_qtd: app_commands.Range[int, 1, 100] = 10,
                       cargo: discord.Role = None):
     cur = db.execute("INSERT INTO produtos(nome,preco,custo,descricao,entrega,multiplo,max_qtd,cargo_id) VALUES(?,?,?,?,?,?,?,?)",
                      (nome, preco, custo, descricao, entrega, int(multiplo), max_qtd, cargo.id if cargo else 0))
