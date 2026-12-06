@@ -2,19 +2,13 @@ services:
   - type: web
     name: loja-bot
     runtime: node
-    plan: starter
+    plan: free
     buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /health
-    disk:
-      name: dados
-      mountPath: /data
-      sizeGB: 1
     envVars:
       - key: NODE_VERSION
         value: 22.12.0
-      - key: DATA_DIR
-        value: /data
       - key: DISCORD_TOKEN
         sync: false
       - key: CLIENT_ID
@@ -28,6 +22,8 @@ services:
       - key: BASE_URL
         sync: false
       - key: ADMIN_PASSWORD
+        sync: false
+      - key: BACKUP_CHANNEL_ID
         sync: false
       - key: SESSION_SECRET
         generateValue: true
