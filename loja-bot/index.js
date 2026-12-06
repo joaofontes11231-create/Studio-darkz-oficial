@@ -3,7 +3,7 @@ const { Client, GatewayIntentBits, REST, Routes, SlashCommandBuilder, EmbedBuild
 const QRCode = require('qrcode');
 const express = require('express'), crypto = require('crypto'), fs = require('fs');
 const db = require('./db');
-const E = process.env, BASE = (E.BASE_URL || '').replace(/\/$/, ''), DIR = E.DATA_DIR || './data';
+const E = process.env, BASE = (E.BASE_URL || '').replace(/\/$/, ''), DIR = db.dir;
 const brl = n => 'R$ ' + Number(n || 0).toFixed(2).replace('.', ','), now = () => Date.now(), eph = o => ({ ...o, flags: 64 });
 const client = new Client({ intents: [GatewayIntentBits.Guilds] });
 
@@ -245,7 +245,7 @@ async function markPaid(id) {
   const o = getOrder(id), st = getStore(o.store_id);
   try { await notify(o, 'approved', { embeds: [new EmbedBuilder().setColor(col(st)).setTitle('✅ Pagamento aprovado').setDescription(`Pedido #${id} — ${brl(o.amount)}. Sua entrega está a caminho.`)] }, { title: '💰 Venda aprovada', d: `Pedido #${id} • ${o.username} • ${brl(o.amount)}` }); } catch (e) { console.log('notify approved', e.message); }
   try { await deliver(id, true); } catch (e) { console.log('deliver', e.message); }
-  refreshOrder(id); return true;
+  refreshOrder(id); backupDb(); return true;
 }
 
 // ---------- Mercado Pago ----------
@@ -535,3 +535,22 @@ app.use((err, req, res, next) => res.status(err.status || 400).json({ error: err
 process.on('unhandledRejection', e => console.error('unhandled', e));
 app.listen(E.PORT || 3000, () => console.log('Site na porta', E.PORT || 3000));
 if (E.DISCORD_TOKEN) client.login(E.DISCORD_TOKEN); else console.log('⚠️ DISCORD_TOKEN ausente: só o site está rodando.');
+
+// ---------- backup do banco no Discord (substitui Disk pago) ----------
+let busy = false, lastMt = 0;
+const mt = () => { let m = 0; for (const f of ['', '-wal']) { try { m = Math.max(m, fs.statSync(DIR + '/loja2.db' + f).mtimeMs); } catch {} } return m; };
+async function backupDb() {
+  const ch = E.BACKUP_CHANNEL_ID; if (!ch || !client.isReady() || busy || mt() === lastMt) return; busy = true;
+  const tmp = DIR + '/backup-tmp.db', cur = mt();
+  try {
+    await db.backup(tmp);
+    const c = await client.channels.fetch(ch);
+    const old = (await c.messages.fetch({ limit: 20 })).filter(m => m.author.id === client.user.id && m.attachments.some(a => a.name === 'loja2.db'));
+    await c.send({ content: '💾 Backup ' + new Date().toISOString(), files: [new AttachmentBuilder(tmp, { name: 'loja2.db' })] });
+    for (const m of old.values()) await m.delete().catch(() => {});
+    lastMt = cur;
+  } catch (e) { console.log('Backup falhou:', e.message); } finally { busy = false; fs.rm(tmp, { force: true }, () => {}); }
+}
+setInterval(backupDb, 10 * 60000);
+client.once('ready', () => setTimeout(backupDb, 15000));
+process.on('SIGTERM', async () => { await backupDb(); process.exit(0); });
