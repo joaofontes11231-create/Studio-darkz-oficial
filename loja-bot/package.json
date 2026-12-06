@@ -2,7 +2,7 @@
   "name": "loja-bot",
   "version": "1.0.0",
   "main": "index.js",
-  "scripts": { "start": "node index.js" },
+  "scripts": { "start": "node restore.js && node index.js" },
    "engines": { "node": "22.x" },
   "dependencies": {
     "better-sqlite3": "^11.3.0",
