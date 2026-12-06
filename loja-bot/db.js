@@ -1,7 +1,8 @@
 const Database = require('better-sqlite3');
 const fs = require('fs');
-const dir = process.env.DATA_DIR || './data';
-fs.mkdirSync(dir + '/uploads', { recursive: true });
+let dir = process.env.DATA_DIR || './data';
+try { fs.mkdirSync(dir + '/uploads', { recursive: true }); fs.accessSync(dir, fs.constants.W_OK); }
+catch (e) { console.warn('⚠️ Sem acesso a ' + dir + ' (' + e.code + '): usando ./data (dados somem a cada deploy; o backup no Discord cobre isso).'); dir = './data'; fs.mkdirSync(dir + '/uploads', { recursive: true }); }
 const db = new Database(dir + '/loja2.db');
 db.pragma('journal_mode = WAL');
 db.exec(`
@@ -33,4 +34,5 @@ CREATE TABLE IF NOT EXISTS showcases(id INTEGER PRIMARY KEY AUTOINCREMENT,store_
  ['showcases', 'channel_id', "TEXT DEFAULT ''"], ['showcases', 'message_id', "TEXT DEFAULT ''"]].forEach(a => addCol(...a));
 if (!db.prepare('SELECT 1 FROM stores').get()) db.prepare("INSERT INTO stores(name,created_at) VALUES('Vértice Store',?)").run(Date.now());
 db.exec("INSERT OR IGNORE INTO cupons(store_id,code,percent,uses_left,active) SELECT 1,UPPER(code),percent,uses_left,active FROM coupons");
+db.dir = dir;
 module.exports = db;
