@@ -1,0 +1,571 @@
+--- prev/index.js	2026-12-06 20:46:42.061761256 +0000
++++ loja/index.js	2026-12-06 20:46:42.116343263 +0000
+@@ -9,6 +9,10 @@
+ 
+ const E = process.env, EPH = MessageFlags.Ephemeral;
+ const testStore = new Map(); // userId -> storeId (testes via DM)
++const GOLD = 0xD4AF37, busy = new Set();
++process.on('unhandledRejection', e => console.error('unhandledRejection', e));
++process.on('uncaughtException', e => console.error('uncaughtException', e));
++for (const k of ['DISCORD_TOKEN', 'CLIENT_ID', 'ADMIN_PASSWORD', 'BASE_URL']) if (!E[k]) console.warn(`⚠️ Variável ${k} não definida.`);
+ const brl = (n) => 'R$ ' + Number(n || 0).toFixed(2).replace('.', ',');
+ const now = () => Date.now();
+ const one = (s, ...p) => db.prepare(s).get(...p);
+@@ -47,8 +51,9 @@
+ const avail = (p) => { const s = stockOf(p); return s < 0 ? Infinity : s; };
+ function productEmbed(p) {
+   const s = stockOf(p), cat = p.category_id ? one('SELECT * FROM categories WHERE id=?', p.category_id) : null;
+-  const e = new EmbedBuilder().setColor(s === 0 ? 0xe74c3c : 0x5865f2).setTitle(p.name).setDescription(p.description || '—')
++  const e = new EmbedBuilder().setColor(s === 0 ? 0xe74c3c : GOLD).setTitle(p.name).setDescription((p.description || '—').length > 1800 ? p.description.slice(0, 1800) + '…' : (p.description || '—'))
+     .addFields({ name: '💰 Preço', value: brl(p.price), inline: true }, { name: '📦 Estoque', value: s < 0 ? '∞' : s === 0 ? 'ESGOTADO' : String(s), inline: true });
++  e.setFooter({ text: (one('SELECT name FROM stores WHERE id=?', p.store_id)?.name || 'Loja') + ' • Pagamento seguro via PIX' });
+   if (cat) e.addFields({ name: '📂 Categoria', value: cat.name, inline: true });
+   if (p.image) e.setImage(p.image);
+   return e;
+@@ -56,6 +61,7 @@
+ function productRow(p) {
+   const r = new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('add:' + p.id).setLabel('Adicionar ao carrinho').setEmoji('🛒').setStyle(ButtonStyle.Success).setDisabled(stockOf(p) === 0));
+   if (p.demo_text || p.demo_image) r.addComponents(new ButtonBuilder().setCustomId('demo:' + p.id).setLabel('Ver demonstração').setEmoji('👁️').setStyle(ButtonStyle.Secondary));
++  if ((p.description || '').length > 1800) r.addComponents(new ButtonBuilder().setCustomId('desc:' + p.id).setLabel('Descrição completa').setEmoji('📄').setStyle(ButtonStyle.Secondary));
+   r.addComponents(new ButtonBuilder().setCustomId('cart').setLabel('Carrinho').setEmoji('🧺').setStyle(ButtonStyle.Primary));
+   return r;
+ }
+@@ -74,7 +80,7 @@
+   const c = one('SELECT * FROM categories WHERE id=? AND store_id=?', cid, sid);
+   const ps = all('SELECT * FROM products WHERE category_id=? AND store_id=? AND active=1 LIMIT 25', cid, sid);
+   if (!c || !ps.length) return false;
+-  const e = new EmbedBuilder().setColor(0x5865f2).setTitle(`${c.emoji || '📂'} ${c.name}`).setDescription('Escolha um produto no menu para ver detalhes, demonstração e adicionar ao carrinho.');
++  const e = new EmbedBuilder().setColor(GOLD).setTitle(`${c.emoji || '📂'} ${c.name}`).setDescription('Escolha um produto no menu para ver detalhes, demonstração e adicionar ao carrinho.');
+   if (c.image) e.setImage(c.image);
+   await ch.send({ embeds: [e], components: [new ActionRowBuilder().addComponents(new StringSelectMenuBuilder().setCustomId('cat').setPlaceholder('Selecione um produto')
+     .addOptions(ps.map(p => ({ label: p.name.slice(0, 100), description: brl(p.price), value: String(p.id) })))),
+@@ -83,25 +89,37 @@
+ }
+ 
+ /* ---------- Carrinho ---------- */
++// valida cupom: ativo, usos, 1x por usuário, produtos elegíveis
++function couponErr(sid, code, uid, items) {
++  const c = one('SELECT * FROM store_coupons WHERE store_id=? AND code=? AND active=1', sid, code);
++  if (!c || c.uses_left === 0) return { error: 'Cupom inválido ou esgotado.' };
++  if (one('SELECT 1 FROM coupon_uses WHERE store_id=? AND code=? AND user_id=?', sid, code, uid) ||
++    one("SELECT 1 FROM orders WHERE store_id=? AND coupon=? AND user_id=? AND status='pending' AND created_at>?", sid, code, uid, now() - 1800000)) return { error: 'Você já usou este cupom.' };
++  const ids = jp(c.product_ids || '[]'), list = Array.isArray(ids) ? ids : [];
++  const elig = items.filter(x => !list.length || list.includes(x.id));
++  return elig.length ? { coupon: c, elig } : { error: 'Este cupom não vale para os produtos do carrinho.' };
++}
+ function calcCart(uid, sid) {
+   const items = all('SELECT c.qty, p.* FROM cart c JOIN products p ON p.id=c.product_id WHERE c.user_id=? AND p.store_id=?', uid, sid);
+   const sub = items.reduce((a, x) => a + x.price * x.qty, 0);
+-  let coupon = null; const cc = one('SELECT code FROM cart_cpn WHERE user_id=? AND store_id=?', uid, sid);
+-  if (cc) { coupon = one('SELECT * FROM store_coupons WHERE store_id=? AND code=? AND active=1', sid, cc.code);
+-    if (!coupon || coupon.uses_left === 0) { coupon = null; run('DELETE FROM cart_cpn WHERE user_id=? AND store_id=?', uid, sid); } }
+-  const disc = coupon ? Math.round(sub * coupon.percent) / 100 : 0;
++  let coupon = null, disc = 0; const cc = one('SELECT code FROM cart_cpn WHERE user_id=? AND store_id=?', uid, sid);
++  if (cc) {
++    const r = couponErr(sid, cc.code, uid, items);
++    if (r.error) run('DELETE FROM cart_cpn WHERE user_id=? AND store_id=?', uid, sid);
++    else { coupon = r.coupon; disc = Math.round(r.elig.reduce((a, x) => a + x.price * x.qty, 0) * coupon.percent) / 100; }
++  }
+   return { items, sub, coupon, disc, total: Math.max(0.01, Math.round((sub - disc) * 100) / 100) };
+ }
+ function cartView(uid, sid) {
+   const c = calcCart(uid, sid);
+   if (!c.items.length) return { embeds: [new EmbedBuilder().setColor(0x95a5a6).setTitle('🧺 Carrinho vazio').setDescription('Adicione produtos pelos painéis da loja.')], components: [] };
+-  const e = new EmbedBuilder().setColor(0x5865f2).setTitle('🧺 Seu carrinho').setDescription(c.items.map(x => `**${x.qty}x** ${x.name} — ${brl(x.price * x.qty)}`).join('\n'))
++  const e = new EmbedBuilder().setColor(GOLD).setTitle('🧺 Seu carrinho').setDescription(c.items.map(x => `**${x.qty}x** ${x.name} — ${brl(x.price * x.qty)}`).join('\n'))
+     .addFields({ name: 'Subtotal', value: brl(c.sub), inline: true });
+   if (c.coupon) e.addFields({ name: `Cupom ${c.coupon.code} (-${c.coupon.percent}%)`, value: '-' + brl(c.disc), inline: true });
+   e.addFields({ name: 'Total', value: `**${brl(c.total)}**`, inline: true });
+   return { embeds: [e], components: [new ActionRowBuilder().addComponents(
+     new ButtonBuilder().setCustomId('pay').setLabel('Pagar com PIX').setEmoji('💳').setStyle(ButtonStyle.Success),
+-    new ButtonBuilder().setCustomId('cpn').setLabel('Cupom').setEmoji('🎟️').setStyle(ButtonStyle.Secondary),
++    c.coupon ? new ButtonBuilder().setCustomId('rcp').setLabel('Remover cupom').setEmoji('❌').setStyle(ButtonStyle.Secondary) : new ButtonBuilder().setCustomId('cpn').setLabel('Cupom').setEmoji('🎟️').setStyle(ButtonStyle.Secondary),
+     new ButtonBuilder().setCustomId('clr').setLabel('Esvaziar').setStyle(ButtonStyle.Danger))] };
+ }
+ 
+@@ -179,10 +197,14 @@
+ const client = new Client({ intents: [GatewayIntentBits.Guilds] });
+ function chunks(t, n = 1900) {
+   const out = []; let cur = '';
+-  for (const l of t.split('\n')) { if ((cur + l).length > n) { out.push(cur); cur = ''; } cur += l + '\n'; }
++  for (let l of t.split('\n')) { while (l.length > n) { if (cur) { out.push(cur); cur = ''; } out.push(l.slice(0, n)); l = l.slice(n); } if ((cur + l).length > n) { out.push(cur); cur = ''; } cur += l + '\n'; }
+   if (cur.trim()) out.push(cur); return out;
+ }
+ async function checkout(i, st) {
++  const k = i.user.id; if (busy.has(k)) return i.editReply({ content: '⏳ Já estou gerando seu Pix...' });
++  busy.add(k); try { return await checkout2(i, st); } finally { busy.delete(k); }
++}
++async function checkout2(i, st) {
+   const uid = i.user.id, c = calcCart(uid, st.id);
+   if (!c.items.length) return i.editReply({ content: '🧺 Carrinho vazio.' });
+   if (!st.mp_token) return i.editReply({ content: '❌ Loja sem credencial de pagamento. Avise o vendedor.' });
+@@ -191,14 +213,15 @@
+   const info = run('INSERT INTO orders(store_id,user_id,username,product_id,product_name,coupon,amount,items,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
+     st.id, uid, i.user.username, items[0].id, items.map(x => `${x.qty}x ${x.name}`).join(', ').slice(0, 200), c.coupon?.code || null, c.total, JSON.stringify(items), now());
+   const order = one('SELECT * FROM orders WHERE id=?', info.lastInsertRowid);
+-  const pay = await createPix(st, order, `Pedido ${order.id}`);
++  let pay; try { pay = await createPix(st, order, `Pedido ${order.id}`); } catch (e) { pay = { message: e.message }; }
+   const td = pay?.point_of_interaction?.transaction_data;
+   if (!td) { run("UPDATE orders SET status='failed' WHERE id=?", order.id); console.error('MP erro:', JSON.stringify(pay)); return i.editReply({ content: '❌ Erro ao gerar PIX. Avise o vendedor.' }); }
+-  run('UPDATE orders SET mp_id=? WHERE id=?', String(pay.id), order.id);
++  run('UPDATE orders SET mp_id=?, pix_code=? WHERE id=?', String(pay.id), td.qr_code, order.id);
+   run('DELETE FROM cart WHERE user_id=? AND product_id IN (SELECT id FROM products WHERE store_id=?)', uid, st.id); run('DELETE FROM cart_cpn WHERE user_id=? AND store_id=?', uid, st.id);
+   const emb = new EmbedBuilder().setColor(0x00b1ea).setTitle(`🧾 Pedido #${order.id}`)
+-    .setDescription(`${items.map(x => `**${x.qty}x** ${x.name}`).join('\n')}\n\nTotal: **${brl(c.total)}**${c.coupon ? ` (cupom ${c.coupon.code})` : ''}\nEscaneie o QR ou use o PIX copia e cola. Expira em 30 min.`).setImage('attachment://qr.png');
+-  await i.editReply({ content: '```' + td.qr_code + '```', embeds: [emb], files: [new AttachmentBuilder(Buffer.from(td.qr_code_base64, 'base64'), { name: 'qr.png' })] });
++    .setDescription(`${items.map(x => `**${x.qty}x** ${x.name}`).join('\n')}\n\nTotal: **${brl(c.total)}**${c.coupon ? ` (cupom ${c.coupon.code})` : ''}\nEscaneie o **QR Code** ou use o **PIX copia e cola** (botão 📋). Expira em 30 min.`).setImage('attachment://qr.png');
++  await i.editReply({ content: '```' + td.qr_code + '```', embeds: [emb], files: [new AttachmentBuilder(Buffer.from(td.qr_code_base64, 'base64'), { name: 'qr.png' })],
++    components: [new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('pix:' + order.id).setLabel('Copiar Pix').setEmoji('📋').setStyle(ButtonStyle.Secondary))] });
+   notify(st, 'payment_created', order, [{ embeds: [new EmbedBuilder().setColor(0x00b1ea).setTitle(`🧾 Pagamento gerado #${order.id}`).setDescription(`${order.product_name}\n${brl(order.amount)} — <@${uid}>`)] }], { items });
+ }
+ async function approve(id) {
+@@ -221,7 +244,7 @@
+   run('UPDATE orders SET delivery=? WHERE id=?', text, id);
+   const cost = items.reduce((a, it) => a + (one('SELECT cost FROM products WHERE id=?', it.id)?.cost || 0) * it.qty, 0);
+   run('UPDATE orders SET cost=?, fee=? WHERE id=?', cost, Math.round(o.amount * (st.fee_percent || 0)) / 100, id);
+-  if (o.coupon) run('UPDATE store_coupons SET uses_left=uses_left-1 WHERE store_id=? AND code=? AND uses_left>0', o.store_id, o.coupon);
++  if (o.coupon) { run('UPDATE store_coupons SET uses_left=uses_left-1 WHERE store_id=? AND code=? AND uses_left>0', o.store_id, o.coupon); run('INSERT OR IGNORE INTO coupon_uses VALUES(?,?,?,?,?)', o.store_id, o.coupon, o.user_id, id, now()); }
+   await notify(st, 'approved', o, [{ embeds: [new EmbedBuilder().setColor(0x2ecc71).setTitle(`✅ Pagamento aprovado #${id}`).setDescription(`${o.product_name}\n${brl(o.amount)} — <@${o.user_id}>`)] }], { items });
+   const ok = await deliverOrder(st, id, items);
+   if (st.customer_role) { try { await (await (await client.guilds.fetch(st.guild_id)).members.fetch(o.user_id)).roles.add(st.customer_role); } catch {} }
+@@ -270,7 +293,7 @@
+       if (!isOwner(st, uid)) return i.reply({ content: '❌ Só o dono da loja usa isso.', flags: EPH });
+       const g = (n) => i.options.get(n)?.value, r = (c) => i.reply({ content: c, flags: EPH });
+       switch (i.commandName) {
+-        case 'produto_add': { const f = !!g('conteudo'); const x = run('INSERT INTO products(store_id,name,description,price,content,category_id,mode) VALUES(?,?,?,?,?,?,?)', sid, g('nome'), g('descricao') || '', g('preco'), g('conteudo') || '', g('categoria') || null, f ? 'fixed' : 'keys'); return r(`✅ Produto #${x.lastInsertRowid}.${f ? '' : ' Use /chaves para o estoque.'}`); }
++        case 'produto_add': { if (!(g('preco') > 0) || g('nome').length > 100) return r('❌ Preço deve ser > 0 e nome até 100 caracteres.'); const f = !!g('conteudo'); const x = run('INSERT INTO products(store_id,name,description,price,content,category_id,mode) VALUES(?,?,?,?,?,?,?)', sid, g('nome'), g('descricao') || '', g('preco'), g('conteudo') || '', g('categoria') || null, f ? 'fixed' : 'keys'); return r(`✅ Produto #${x.lastInsertRowid}.${f ? '' : ' Use /chaves para o estoque.'}`); }
+         case 'produtos': return r(all('SELECT * FROM products WHERE store_id=?', sid).map(p => { const s = stockOf(p); return `#${p.id} • ${p.name} • ${brl(p.price)} • estoque ${s < 0 ? '∞' : s}${p.active ? '' : ' (off)'}`; }).join('\n') || 'Nenhum.');
+         case 'produto_del': run('DELETE FROM products WHERE id=? AND store_id=?', g('id'), sid); return r('🗑️ Removido.');
+         case 'categoria_add': return r(`✅ Categoria #${run('INSERT INTO categories(store_id,name,emoji) VALUES(?,?,?)', sid, g('nome'), g('emoji') || '').lastInsertRowid}`);
+@@ -278,7 +301,11 @@
+         case 'categoria_del': run('DELETE FROM categories WHERE id=? AND store_id=?', g('id'), sid); run('UPDATE products SET category_id=NULL WHERE category_id=? AND store_id=?', g('id'), sid); return r('🗑️ Removida.');
+         case 'chaves': if (!one('SELECT id FROM products WHERE id=? AND store_id=?', g('produto'), sid)) return r('❌ Produto não existe.');
+           return i.showModal(new ModalBuilder().setCustomId('keys:' + g('produto')).setTitle('Adicionar chaves').addComponents(new ActionRowBuilder().addComponents(new TextInputBuilder().setCustomId('k').setLabel('Uma chave por linha').setStyle(TextInputStyle.Paragraph).setRequired(true))));
+-        case 'cupom_add': run('INSERT OR REPLACE INTO store_coupons(store_id,code,percent,uses_left) VALUES(?,?,?,?)', sid, g('codigo').toUpperCase(), g('porcentagem'), g('usos') ?? -1); return r('✅ Cupom criado.');
++        case 'cupom_add': {
++          const code = g('codigo').trim().toUpperCase(), pct = g('porcentagem');
++          if (!/^[A-Z0-9_-]{3,20}$/.test(code) || !(pct > 0 && pct <= 100)) return r('❌ Código 3–20 (A-Z 0-9 _ -) e desconto entre 0 e 100%.');
++          run('INSERT OR REPLACE INTO store_coupons(store_id,code,percent,uses_left) VALUES(?,?,?,?)', sid, code, pct, g('usos') > 0 ? g('usos') : -1); return r('✅ Cupom criado (vale p/ todos os produtos; restrinja pelo site).');
++        }
+         case 'cupons': return r(all('SELECT * FROM store_coupons WHERE store_id=?', sid).map(c => `${c.code} • ${c.percent}% • usos ${c.uses_left < 0 ? '∞' : c.uses_left}`).join('\n') || 'Nenhum.');
+         case 'cupom_del': run('DELETE FROM store_coupons WHERE store_id=? AND code=?', sid, g('codigo').toUpperCase()); return r('🗑️ Removido.');
+         case 'painel_produto': return r((await postProduct(i.channel, g('id'), sid)) ? '✅ Postado.' : '❌ Produto não existe.');
+@@ -312,7 +339,13 @@
+         const parts = chunks(o.delivery || ''); await i.reply({ content: parts.shift() || 'Fale com o vendedor.', flags: EPH });
+         for (const c of parts) await i.followUp({ content: c, flags: EPH }); run('UPDATE orders SET delivered=1 WHERE id=?', o.id); return;
+       }
++      if (a === 'pix') { const o = one('SELECT * FROM orders WHERE id=? AND store_id=?', x, sid); return (!o || o.user_id !== uid || !o.pix_code) ? i.reply({ content: '❌ Pix não encontrado.', flags: EPH }) : i.reply({ content: o.pix_code, flags: EPH }); }
++      if (a === 'desc') {
++        const p = one('SELECT * FROM products WHERE id=? AND store_id=?', x, sid); if (!p) return i.reply({ content: '❌ Indisponível.', flags: EPH });
++        const parts = chunks(p.description || '', 1900); await i.reply({ content: parts.shift() || '—', flags: EPH }); for (const c of parts) await i.followUp({ content: c, flags: EPH }); return;
++      }
+       if (!live(st)) return i.reply({ content: LOCK, flags: EPH });
++      if (a === 'rcp') { run('DELETE FROM cart_cpn WHERE user_id=? AND store_id=?', uid, sid); return i.update(cartView(uid, sid)); }
+       if (a === 'add') {
+         const p = one('SELECT * FROM products WHERE id=? AND store_id=? AND active=1', x, sid);
+         if (!p) return i.reply({ content: '❌ Indisponível.', flags: EPH });
+@@ -329,8 +362,10 @@
+     }
+     if (i.isModalSubmit()) {
+       if (i.customId === 'cpm') {
+-        const code = i.fields.getTextInputValue('code').trim().toUpperCase(), c = one('SELECT * FROM store_coupons WHERE store_id=? AND code=? AND active=1', sid, code);
+-        if (!c || c.uses_left === 0) return i.reply({ content: '❌ Cupom inválido ou esgotado.', flags: EPH });
++        const code = i.fields.getTextInputValue('code').trim().toUpperCase();
++        if (one('SELECT 1 FROM cart_cpn WHERE user_id=? AND store_id=?', uid, sid)) return i.reply({ content: '❌ Só 1 cupom por pedido. Remova o atual antes.', flags: EPH });
++        const cr = couponErr(sid, code, uid, calcCart(uid, sid).items);
++        if (cr.error) return i.reply({ content: '❌ ' + cr.error, flags: EPH });
+         run('INSERT OR REPLACE INTO cart_cpn VALUES(?,?,?)', uid, sid, code); return i.update(cartView(uid, sid));
+       }
+       if (i.customId.startsWith('keys:') && isOwner(st, uid)) {
+@@ -347,7 +382,9 @@
+ });
+ client.once('ready', async () => { console.log('Bot online:', client.user.tag); for (const s of all('SELECT guild_id FROM stores WHERE guild_id IS NOT NULL')) await registerCmds(s.guild_id); });
+ 
++let polling = false;
+ setInterval(async () => {
++  if (polling) return; polling = true;
+   for (const o of all("SELECT * FROM orders WHERE status='pending' AND mp_id IS NOT NULL AND created_at>?", now() - 864e5)) {
+     try {
+       const st = storeId(o.store_id), p = await mp('/v1/payments/' + o.mp_id, st.mp_token);
+@@ -355,11 +392,13 @@
+       else if (['cancelled', 'expired', 'rejected'].includes(p.status)) run("UPDATE orders SET status='cancelled' WHERE id=? AND status='pending'", o.id);
+     } catch {}
+   }
++  polling = false;
+ }, 30000);
+ 
+ /* ---------- Site / API ---------- */
+ const app = express();
+ app.use(express.json({ limit: '10mb' }));
++['get', 'post', 'put', 'delete'].forEach(m => { const o = app[m].bind(app); app[m] = (p, ...h) => o(p, ...h.map(f => typeof f === 'function' && f.length < 4 ? (req, res, next) => Promise.resolve().then(() => f(req, res, next)).catch(e => { console.error(e); if (!res.headersSent) res.status(500).json({ error: 'Erro interno: ' + e.message }); }) : f)); });
+ app.get('/health', (_, r) => r.send('ok'));
+ app.post('/webhook/mp', async (req, res) => {
+   res.sendStatus(200);
+@@ -374,19 +413,49 @@
+ app.post('/api/login', (req, res) => (E.ADMIN_PASSWORD && req.body.password === E.ADMIN_PASSWORD) ? res.json({ token: TOKEN }) : res.status(401).json({ error: 'senha' }));
+ app.use('/api', (req, res, next) => req.headers.authorization === 'Bearer ' + TOKEN ? next() : res.status(401).json({ error: 'auth' }));
+ 
++// ---------- validações ----------
++const SNOW = /^\d{15,25}$/, URL_RE = /^https?:\/\/\S+$/;
++const cleanDm = (x) => {
++  const o = typeof x === 'string' ? jp(x) : (x || {}), out = {};
++  for (const ev of Object.keys(DM_DEF)) if (o[ev] && typeof o[ev] === 'object') out[ev] = { on: !!o[ev].on,
++    ...(Array.isArray(o[ev].targets) ? { targets: o[ev].targets.filter(t => ['buyer', 'owner', 'staff', 'custom'].includes(t)) } : {}),
++    ...(o[ev].custom ? { custom: csv(o[ev].custom).filter(v => SNOW.test(v)).join(',') } : {}) };
++  return JSON.stringify(out);
++};
++const vStore = (b) => {
++  if (!String(b.name || '').trim() || b.name.length > 60) return 'Nome da loja obrigatório (até 60 caracteres).';
++  if (b.guild_id && !SNOW.test(String(b.guild_id).trim())) return 'guild_id inválido (somente números, 15–25 dígitos).';
++  for (const k of ['owner_id', 'log_channel', 'customer_role', 'fallback_channel', 'ticket_category']) if (b[k] && !SNOW.test(String(b[k]).trim())) return `${k} inválido (somente números do Discord).`;
++  if (csv(b.staff_ids).some(v => !SNOW.test(v))) return 'staff_ids: IDs numéricos separados por vírgula.';
++  if (b.fee_percent !== '' && b.fee_percent != null && !(+b.fee_percent >= 0 && +b.fee_percent <= 100)) return 'Taxa deve estar entre 0 e 100.';
++  if (b.mp_token && !/^(APP_USR|TEST)-[\w-]{20,}$/.test(String(b.mp_token).trim())) return 'Token do Mercado Pago inválido (deve começar com APP_USR- ou TEST-).';
++};
++const vProd = (req) => {
++  const b = req.body;
++  if (!String(b.name || '').trim() || String(b.name).length > 100) return 'Nome obrigatório (até 100 caracteres).';
++  if (!(+b.price > 0)) return 'Preço deve ser maior que 0.';
++  if (b.stock !== '' && b.stock != null && !(Number.isInteger(+b.stock) && +b.stock >= -1)) return 'Estoque inválido (inteiro; vazio = ilimitado).';
++  if (b.cost !== '' && b.cost != null && !(+b.cost >= 0)) return 'Custo inválido.';
++  for (const k of ['image', 'demo_image']) if (b[k] && !URL_RE.test(b[k])) return 'URL de imagem inválida (use http/https).';
++  if (b.category_id && !one('SELECT 1 FROM categories WHERE id=? AND store_id=?', b.category_id, req.st.id)) return 'Categoria inválida para esta loja.';
++};
++const vCat = (b) => (!String(b.name || '').trim() || b.name.length > 100) ? 'Nome da categoria obrigatório (até 100).' : (b.image && !URL_RE.test(b.image)) ? 'URL de imagem inválida.' : (String(b.emoji || '').length > 16 ? 'Emoji muito longo.' : null);
+ // lojas
+ const SF = ['name', 'guild_id', 'owner_id', 'staff_ids', 'license_status', 'license_until', 'log_channel', 'customer_role', 'fallback', 'fallback_channel', 'ticket_category', 'dm_json', 'fee_percent'];
+-const sv = (b) => [String(b.name || 'Loja'), b.guild_id ? String(b.guild_id).trim() : null, b.owner_id || '', b.staff_ids || '', ['active', 'suspended', 'expired'].includes(b.license_status) ? b.license_status : 'active',
+-  b.license_until ? +b.license_until : null, b.log_channel || '', b.customer_role || '', ['channel', 'ticket', 'none'].includes(b.fallback) ? b.fallback : 'channel', b.fallback_channel || '', b.ticket_category || '', typeof b.dm_json === 'string' ? b.dm_json : JSON.stringify(b.dm_json || {}), b.fee_percent === '' || b.fee_percent == null ? 0.99 : +b.fee_percent];
++const sv = (b) => [String(b.name || 'Loja'), b.guild_id ? String(b.guild_id).trim() : null, String(b.owner_id || '').trim(), b.staff_ids || '', ['active', 'suspended', 'expired'].includes(b.license_status) ? b.license_status : 'active',
++  b.license_until ? +b.license_until : null, String(b.log_channel || '').trim(), String(b.customer_role || '').trim(), ['channel', 'ticket', 'none'].includes(b.fallback) ? b.fallback : 'channel', String(b.fallback_channel || '').trim(), String(b.ticket_category || '').trim(), cleanDm(b.dm_json), b.fee_percent === '' || b.fee_percent == null ? 0.99 : +b.fee_percent];
+ const pub = (s) => ({ ...s, mp_token: '', mp_set: !!s.mp_token });
+ app.get('/api/stores', (_, res) => res.json(all('SELECT * FROM stores ORDER BY id').map(pub)));
+ app.post('/api/stores', (req, res) => {
++  const ve = vStore(req.body); if (ve) return res.status(400).json({ error: ve });
+   try {
+     const id = run(`INSERT INTO stores(${SF},mp_token,created_at) VALUES(${SF.map(() => '?')},?,?)`, ...sv(req.body), (req.body.mp_token || '').trim(), now()).lastInsertRowid;
+     if (req.body.guild_id) registerCmds(req.body.guild_id); res.json({ id });
+   } catch (e) { res.status(400).json({ error: String(e.message).includes('UNIQUE') ? 'guild_id já usado por outra loja' : e.message }); }
+ });
+ app.put('/api/stores/:id', (req, res) => {
++  const ve = vStore(req.body); if (ve) return res.status(400).json({ error: ve });
++  if (!storeId(req.params.id)) return res.status(404).json({ error: 'Loja não encontrada.' });
+   try {
+     run(`UPDATE stores SET ${SF.map(f => f + '=?')} WHERE id=?`, ...sv(req.body), req.params.id);
+     if (req.body.mp_token) run('UPDATE stores SET mp_token=? WHERE id=?', req.body.mp_token.trim(), req.params.id);
+@@ -395,7 +464,8 @@
+ });
+ app.post('/api/upload', (req, res) => {
+   const m = /^data:image\/(png|jpe?g|webp|gif);base64,(.+)$/.exec(req.body.data || '');
+-  if (!m) return res.status(400).json({ error: 'imagem inválida' });
++  if (!m) return res.status(400).json({ error: 'Imagem inválida (png, jpg, webp ou gif).' });
++  if (!E.BASE_URL) return res.status(400).json({ error: 'Defina BASE_URL no Render para usar upload (o Discord precisa de URL pública).' });
+   const f = crypto.randomBytes(8).toString('hex') + '.' + m[1].replace('jpeg', 'jpg');
+   fs.writeFileSync(db.dir + '/uploads/' + f, Buffer.from(m[2], 'base64')); res.json({ url: BASE() + '/uploads/' + f });
+ });
+@@ -428,15 +498,15 @@
+     pendentes: one("SELECT COUNT(*) n FROM orders WHERE status='pending' AND store_id=?", s).n, clientes: one("SELECT COUNT(DISTINCT user_id) n FROM orders WHERE status='paid' AND store_id=?", s).n });
+ });
+ app.get('/api/categories', (req, res) => res.json(all('SELECT * FROM categories WHERE store_id=? ORDER BY id', SID(req))));
+-app.post('/api/categories', (req, res) => { const b = req.body; res.json({ id: run('INSERT INTO categories(store_id,name,emoji,image) VALUES(?,?,?,?)', SID(req), b.name, b.emoji || '', b.image || '').lastInsertRowid }); });
+-app.put('/api/categories/:id', (req, res) => { const b = req.body; run('UPDATE categories SET name=?,emoji=?,image=? WHERE id=? AND store_id=?', b.name, b.emoji || '', b.image || '', req.params.id, SID(req)); res.json({ ok: 1 }); });
++app.post('/api/categories', (req, res) => { const b = req.body, ve = vCat(b); if (ve) return res.status(400).json({ error: ve }); res.json({ id: run('INSERT INTO categories(store_id,name,emoji,image) VALUES(?,?,?,?)', SID(req), b.name, b.emoji || '', b.image || '').lastInsertRowid }); });
++app.put('/api/categories/:id', (req, res) => { const b = req.body, ve = vCat(b); if (ve) return res.status(400).json({ error: ve }); run('UPDATE categories SET name=?,emoji=?,image=? WHERE id=? AND store_id=?', b.name, b.emoji || '', b.image || '', req.params.id, SID(req)); res.json({ ok: 1 }); });
+ app.delete('/api/categories/:id', (req, res) => { run('DELETE FROM categories WHERE id=? AND store_id=?', req.params.id, SID(req)); run('UPDATE products SET category_id=NULL WHERE category_id=? AND store_id=?', req.params.id, SID(req)); res.json({ ok: 1 }); });
+ const PF = ['name', 'description', 'price', 'content', 'stock', 'active', 'category_id', 'image', 'demo_text', 'demo_image', 'mode', 'dm_json', 'cost'];
+-const pv = (b) => [b.name, b.description || '', +b.price, b.content || '', b.stock === '' || b.stock == null ? -1 : +b.stock, (b.active === false || b.active === 0) ? 0 : 1, b.category_id ? +b.category_id : null, b.image || '', b.demo_text || '', b.demo_image || '', b.mode === 'keys' ? 'keys' : 'fixed', typeof b.dm_json === 'string' ? b.dm_json : JSON.stringify(b.dm_json || {}), +b.cost || 0];
++const pv = (b) => [b.name, b.description || '', +b.price, b.content || '', b.stock === '' || b.stock == null ? -1 : +b.stock, (b.active === false || b.active === 0) ? 0 : 1, b.category_id ? +b.category_id : null, b.image || '', b.demo_text || '', b.demo_image || '', b.mode === 'keys' ? 'keys' : 'fixed', cleanDm(b.dm_json), +b.cost || 0];
+ const mine = (req, pid) => one('SELECT * FROM products WHERE id=? AND store_id=?', pid, SID(req));
+ app.get('/api/products', (req, res) => res.json(all('SELECT * FROM products WHERE store_id=? ORDER BY id DESC', SID(req)).map(p => ({ ...p, estoque: stockOf(p) }))));
+-app.post('/api/products', (req, res) => res.json({ id: run(`INSERT INTO products(store_id,${PF}) VALUES(?,${PF.map(() => '?')})`, SID(req), ...pv(req.body)).lastInsertRowid }));
+-app.put('/api/products/:id', (req, res) => { run(`UPDATE products SET ${PF.map(f => f + '=?')} WHERE id=? AND store_id=?`, ...pv(req.body), req.params.id, SID(req)); updatePanels(req.params.id); res.json({ ok: 1 }); });
++app.post('/api/products', (req, res) => vProd(req) ? res.status(400).json({ error: vProd(req) }) : res.json({ id: run(`INSERT INTO products(store_id,${PF}) VALUES(?,${PF.map(() => '?')})`, SID(req), ...pv(req.body)).lastInsertRowid }));
++app.put('/api/products/:id', (req, res) => { const ve = vProd(req); if (ve) return res.status(400).json({ error: ve }); run(`UPDATE products SET ${PF.map(f => f + '=?')} WHERE id=? AND store_id=?`, ...pv(req.body), req.params.id, SID(req)); updatePanels(req.params.id); res.json({ ok: 1 }); });
+ app.delete('/api/products/:id', (req, res) => { run('DELETE FROM products WHERE id=? AND store_id=?', req.params.id, SID(req)); res.json({ ok: 1 }); });
+ app.get('/api/keys/:pid', (req, res) => {
+   if (!mine(req, req.params.pid)) return res.json({ free: [], freeCount: 0, sold: 0 });
+@@ -454,7 +524,14 @@
+   if (k) { run('DELETE FROM stock_keys WHERE id=? AND sold_order IS NULL', k.id); updatePanels(k.product_id); } res.json({ ok: 1 });
+ });
+ app.get('/api/coupons', (req, res) => res.json(all('SELECT * FROM store_coupons WHERE store_id=?', SID(req))));
+-app.post('/api/coupons', (req, res) => { const b = req.body; run('INSERT OR REPLACE INTO store_coupons(store_id,code,percent,uses_left) VALUES(?,?,?,?)', SID(req), String(b.code).toUpperCase(), +b.percent, b.uses === '' || b.uses == null ? -1 : +b.uses); res.json({ ok: 1 }); });
++app.post('/api/coupons', (req, res) => {
++  const b = req.body, code = String(b.code || '').trim().toUpperCase(), pct = +b.percent, uses = b.uses === '' || b.uses == null ? -1 : +b.uses;
++  if (!/^[A-Z0-9_-]{3,20}$/.test(code)) return res.status(400).json({ error: 'Código: 3–20 caracteres (A-Z, 0-9, _ -).' });
++  if (!(pct > 0 && pct <= 100)) return res.status(400).json({ error: 'Desconto deve ser entre 0,01 e 100%.' });
++  if (uses !== -1 && !(Number.isInteger(uses) && uses > 0)) return res.status(400).json({ error: 'Usos: inteiro maior que 0 (vazio = ilimitado).' });
++  const ids = [...new Set((b.product_ids || []).map(Number))].filter(id => one('SELECT 1 FROM products WHERE id=? AND store_id=?', id, SID(req)));
++  run('INSERT OR REPLACE INTO store_coupons(store_id,code,percent,uses_left,product_ids) VALUES(?,?,?,?,?)', SID(req), code, pct, uses, JSON.stringify(ids)); res.json({ ok: 1 });
++});
+ app.delete('/api/coupons/:code', (req, res) => { run('DELETE FROM store_coupons WHERE store_id=? AND code=?', SID(req), req.params.code); res.json({ ok: 1 }); });
+ app.get('/api/orders', (req, res) => res.json(all('SELECT * FROM orders WHERE store_id=? ORDER BY id DESC LIMIT 300', SID(req))));
+ app.get('/api/customers', (req, res) => res.json(all("SELECT user_id, MAX(username) username, COUNT(*) compras, SUM(amount) total, MAX(paid_at) ultima FROM orders WHERE status='paid' AND store_id=? GROUP BY user_id ORDER BY total DESC", SID(req))));
+@@ -476,5 +553,6 @@
+ require('./showcase')(app, { db, one, all, run, client, ownerOf, brl, now, dmCfg, notify, deliverOrder, createPix, testStore });
+ 
+ app.use(express.static(__dirname + '/public'));
++app.use((err, req, res, next) => res.status(err.status || 500).json({ error: err.type === 'entity.too.large' ? 'Arquivo muito grande (máx. 10MB).' : 'Erro: ' + err.message }));
+ app.listen(process.env.PORT || 3000, () => console.log('Site ativo'));
+-client.login(E.DISCORD_TOKEN);
++client.login(E.DISCORD_TOKEN).catch(e => console.error('❌ Login do Discord falhou:', e.message));
+--- prev/db.js	2026-12-06 20:46:42.061885520 +0000
++++ loja/db.js	2026-12-06 20:46:42.113055019 +0000
+@@ -38,7 +38,8 @@
+ `);
+ for (const q of ['ALTER TABLE categories ADD COLUMN store_id INTEGER DEFAULT 1', 'ALTER TABLE products ADD COLUMN store_id INTEGER DEFAULT 1',
+   'ALTER TABLE orders ADD COLUMN store_id INTEGER DEFAULT 1', "ALTER TABLE products ADD COLUMN dm_json TEXT DEFAULT '{}'",
+-  'ALTER TABLE products ADD COLUMN cost REAL DEFAULT 0', 'ALTER TABLE stores ADD COLUMN fee_percent REAL DEFAULT 0.99', 'ALTER TABLE orders ADD COLUMN cost REAL DEFAULT 0']) { try { db.exec(q); } catch {} }
++  'ALTER TABLE products ADD COLUMN cost REAL DEFAULT 0', 'ALTER TABLE stores ADD COLUMN fee_percent REAL DEFAULT 0.99', 'ALTER TABLE orders ADD COLUMN cost REAL DEFAULT 0',
++  "ALTER TABLE store_coupons ADD COLUMN product_ids TEXT DEFAULT '[]'", "ALTER TABLE orders ADD COLUMN pix_code TEXT DEFAULT ''"]) { try { db.exec(q); } catch {} }
+ // taxa do PIX (retroativa, só na 1ª vez)
+ try { db.exec('ALTER TABLE orders ADD COLUMN fee REAL DEFAULT 0'); db.exec("UPDATE orders SET fee=ROUND(amount*0.0099,2) WHERE status='paid'"); } catch {}
+ // loja padrão (migra dados antigos)
+@@ -48,6 +49,7 @@
+     db.prepare("SELECT v FROM settings WHERE k='mp_token'").get()?.v || E.MP_ACCESS_TOKEN || '', E.LOG_CHANNEL_ID || '', E.CUSTOMER_ROLE_ID || '', Date.now());
+   try { db.exec('INSERT OR IGNORE INTO store_coupons(store_id,code,percent,uses_left,active) SELECT 1,code,percent,uses_left,active FROM coupons'); } catch {}
+ }
++db.exec('CREATE TABLE IF NOT EXISTS coupon_uses(store_id INTEGER, code TEXT, user_id TEXT, order_id INTEGER, used_at INTEGER, PRIMARY KEY(store_id, code, user_id))');
+ db.dir = dir;
+ db.getSetting = (k, env) => db.prepare('SELECT v FROM settings WHERE k=?').get(k)?.v || env || '';
+ db.setSetting = (k, v) => db.prepare('INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)').run(k, v);
+--- prev/showcase.js	2026-12-06 20:46:42.061955617 +0000
++++ loja/showcase.js	2026-12-06 20:46:42.116906302 +0000
+@@ -3,16 +3,23 @@
+ module.exports = (app, c) => {
+   const { db, one, all, run, client, ownerOf, brl, now, dmCfg, notify, deliverOrder, createPix, testStore } = c;
+   db.exec(`CREATE TABLE IF NOT EXISTS showcases(id INTEGER PRIMARY KEY AUTOINCREMENT, store_id INTEGER, name TEXT, title TEXT DEFAULT '', description TEXT DEFAULT '',
+-    color TEXT DEFAULT '#5865f2', image TEXT DEFAULT '', thumbnail TEXT DEFAULT '', footer TEXT DEFAULT '', product_ids TEXT DEFAULT '[]', channel_id TEXT DEFAULT '', message_id TEXT DEFAULT '', updated_at INTEGER)`);
++    color TEXT DEFAULT '#D4AF37', image TEXT DEFAULT '', thumbnail TEXT DEFAULT '', footer TEXT DEFAULT '', product_ids TEXT DEFAULT '[]', channel_id TEXT DEFAULT '', message_id TEXT DEFAULT '', updated_at INTEGER)`);
+   const SV = ['name', 'title', 'description', 'color', 'image', 'thumbnail', 'footer', 'product_ids'];
+   const url = (u) => /^https?:\/\//.test(u || '') ? u : null;
+-  const val = (b) => [b.name || 'Vitrine', b.title || '', b.description || '', /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#5865f2', b.image || '', b.thumbnail || '', b.footer || '',
+-    JSON.stringify((b.product_ids || []).slice(0, 25).map(Number))];
++  const vShow = (b) => {
++    if (String(b.description || '').length > 4096) return 'Descrição da vitrine: máximo 4096 caracteres (limite do Discord).';
++    if (String(b.title || '').length > 256) return 'Título: máximo 256 caracteres.';
++    if (String(b.footer || '').length > 2048) return 'Rodapé: máximo 2048 caracteres.';
++    for (const k of ['image', 'thumbnail']) if (b[k] && !url(b[k])) return 'URL de imagem inválida (http/https).';
++    if (b.color && !/^#[0-9a-f]{6}$/i.test(b.color)) return 'Cor inválida.';
++  };
++  const val = (b, sid) => [b.name || 'Vitrine', b.title || '', b.description || '', /^#[0-9a-f]{6}$/i.test(b.color) ? b.color : '#D4AF37', b.image || '', b.thumbnail || '', b.footer || '',
++    JSON.stringify((b.product_ids || []).map(Number).filter(id => one('SELECT 1 FROM products WHERE id=? AND store_id=?', id, sid)).slice(0, 25))];
+   const mine = (req, id) => one('SELECT * FROM showcases WHERE id=? AND store_id=?', id, req.st.id);
+ 
+   app.get('/api/showcases', (req, res) => res.json(all('SELECT * FROM showcases WHERE store_id=? ORDER BY id DESC', req.st.id)));
+-  app.post('/api/showcases', (req, res) => res.json({ id: run(`INSERT INTO showcases(store_id,${SV},updated_at) VALUES(?,${SV.map(() => '?')},?)`, req.st.id, ...val(req.body), now()).lastInsertRowid }));
+-  app.put('/api/showcases/:id', (req, res) => { run(`UPDATE showcases SET ${SV.map(f => f + '=?')},updated_at=? WHERE id=? AND store_id=?`, ...val(req.body), now(), req.params.id, req.st.id); res.json({ ok: 1 }); });
++  app.post('/api/showcases', (req, res) => vShow(req.body) ? res.status(400).json({ error: vShow(req.body) }) : res.json({ id: run(`INSERT INTO showcases(store_id,${SV},updated_at) VALUES(?,${SV.map(() => '?')},?)`, req.st.id, ...val(req.body, req.st.id), now()).lastInsertRowid }));
++  app.put('/api/showcases/:id', (req, res) => { const ve = vShow(req.body); if (ve) return res.status(400).json({ error: ve }); run(`UPDATE showcases SET ${SV.map(f => f + '=?')},updated_at=? WHERE id=? AND store_id=?`, ...val(req.body, req.st.id), now(), req.params.id, req.st.id); res.json({ ok: 1 }); });
+   app.delete('/api/showcases/:id', (req, res) => { run('DELETE FROM showcases WHERE id=? AND store_id=?', req.params.id, req.st.id); res.json({ ok: 1 }); });
+ 
+   // canais de texto do servidor da loja (e checagem se o bot está lá)
+@@ -25,7 +32,7 @@
+ 
+   const build = (sc) => {
+     const ps = JSON.parse(sc.product_ids || '[]').map(id => one('SELECT * FROM products WHERE id=? AND store_id=? AND active=1', id, sc.store_id)).filter(Boolean);
+-    const e = new EmbedBuilder().setColor(sc.color || '#5865f2').setDescription(sc.description || '\u200b');
++    const e = new EmbedBuilder().setColor(sc.color || '#D4AF37').setDescription(sc.description || '\u200b');
+     if (sc.title) e.setTitle(sc.title.slice(0, 256));
+     if (url(sc.image)) e.setImage(sc.image);
+     if (url(sc.thumbnail)) e.setThumbnail(sc.thumbnail);
+@@ -35,11 +42,12 @@
+       new ActionRowBuilder().addComponents(new ButtonBuilder().setCustomId('cart').setLabel('Carrinho').setEmoji('🧺').setStyle(ButtonStyle.Primary))] : [];
+     return { embeds: [e], components };
+   };
+-  const chanOk = async (req, id) => { const ch = await client.channels.fetch(id); if (ch.guildId !== req.st.guild_id) throw new Error('Canal de outro servidor.'); return ch; };
++  const chanOk = async (req, id) => { if (!/^\d{15,25}$/.test(String(id || ''))) throw new Error('Selecione um canal.'); const ch = await client.channels.fetch(id); if (ch.guildId !== req.st.guild_id) throw new Error('Canal de outro servidor.'); return ch; };
+ 
+   app.post('/api/showcases/:id/publish', async (req, res) => {
+     try {
+-      const sc = mine(req, req.params.id), ch = await chanOk(req, req.body.channelId), payload = build(sc);
++      const sc = mine(req, req.params.id); if (!sc) return res.json({ ok: false, error: 'Vitrine não encontrada.' });
++      const ch = await chanOk(req, req.body.channelId), payload = build(sc);
+       if (!payload.components.length) return res.json({ ok: false, error: 'Adicione ao menos 1 produto ativo.' });
+       let msg;
+       if (sc.message_id && sc.channel_id === ch.id) { try { msg = await (await ch.messages.fetch(sc.message_id)).edit(payload); } catch {} }
+@@ -50,9 +58,11 @@
+   });
+   app.post('/api/showcases/:id/test', async (req, res) => {
+     try {
+-      const sc = mine(req, req.params.id), payload = { content: '🧪 **TESTE** de vitrine (não publicada)', ...build(sc) };
++      const sc = mine(req, req.params.id); if (!sc) return res.json({ ok: false, error: 'Vitrine não encontrada.' });
++      const payload = { content: '🧪 **TESTE** de vitrine (não publicada)', ...build(sc) };
+       if (req.body.mode === 'dm') {
+         const uid = String(req.body.userId || '').trim() || ownerOf(req.st);
++        if (!/^\d{15,25}$/.test(String(uid))) throw new Error('ID de usuário inválido (ou defina o ID do dono na loja).');
+         await (await client.users.fetch(uid)).send(payload); testStore.set(uid, req.st.id); // botões da DM usam esta loja
+       } else await (await chanOk(req, req.body.channelId)).send(payload);
+       res.json({ ok: true });
+@@ -62,7 +72,7 @@
+   // ---- testes de fluxo (nada é cobrado nem baixa estoque) ----
+   const price = (st, p, code) => {
+     let cp = null;
+-    if (code) { cp = one('SELECT * FROM store_coupons WHERE store_id=? AND code=? AND active=1', st.id, String(code).toUpperCase()); if (!cp || cp.uses_left === 0) return { error: 'Cupom inválido ou esgotado.' }; }
++    if (code) { cp = one('SELECT * FROM store_coupons WHERE store_id=? AND code=? AND active=1', st.id, String(code).toUpperCase()); if (!cp || cp.uses_left === 0) return { error: 'Cupom inválido ou esgotado.' }; const ids = JSON.parse(cp.product_ids || '[]'); if (ids.length && !ids.includes(p.id)) return { error: 'Este cupom não vale para este produto.' }; }
+     return { amount: Math.max(0.01, Math.round(p.price * (1 - (cp ? cp.percent : 0) / 100) * 100) / 100), coupon: cp?.code || null, percent: cp?.percent || 0 };
+   };
+   const mkTest = (st, p, pr, uid, extra = '') => {
+@@ -79,7 +89,9 @@
+   };
+   app.post('/api/test/purchase', async (req, res) => {
+     const r = prep(req); if (r.error) return res.json(r);
+-    const st = req.st, uid = String(req.body.user_id || '').trim() || ownerOf(st), { id, items, order } = mkTest(st, r.p, r.pr, uid);
++    const st = req.st, uid = String(req.body.user_id || '').trim() || ownerOf(st);
++    if (!/^\d{15,25}$/.test(String(uid))) return res.json({ error: 'ID do comprador inválido (ou defina o ID do dono na loja).' });
++    const { id, items, order } = mkTest(st, r.p, r.pr, uid);
+     testStore.set(uid, st.id);
+     await notify(st, 'payment_created', order, [{ content: `🧪 **TESTE** — pagamento gerado #${id}: ${order.product_name} — ${brl(order.amount)}` }], { items });
+     await notify(st, 'approved', order, [{ content: `🧪 **TESTE** — pagamento aprovado #${id}: ${order.product_name} — ${brl(order.amount)}` }], { items });
+--- prev/package.json	2026-12-06 20:46:42.061996531 +0000
++++ loja/package.json	2026-12-06 20:46:42.112656433 +0000
+@@ -3,7 +3,7 @@
+   "version": "1.0.0",
+   "main": "index.js",
+   "scripts": { "start": "node index.js" },
+-  "engines": { "node": ">=18" },
++  "engines": { "node": "20.x" },
+   "dependencies": {
+     "better-sqlite3": "^11.3.0",
+     "discord.js": "^14.16.3",
+--- prev/public/builder.js	2026-12-06 20:46:42.063375625 +0000
++++ loja/public/builder.js	2026-12-06 20:46:42.117266627 +0000
+@@ -12,7 +12,7 @@
+ const DEF = { payment_created: { on: false, targets: ['owner'] }, approved: { on: true, targets: ['owner'] }, delivered: { on: true, targets: ['buyer'] }, support: { on: true, targets: ['owner'] } };
+ const DMT = { buyer: 'comprador', owner: 'dono', staff: 'staff', custom: 'IDs' };
+ const mdx = s => esc(s).replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`(.+?)`/g, '<code>$1</code>').replace(/\*(.+?)\*/g, '<i>$1</i>');
+-const blankV = () => ({ id: '', name: 'Nova vitrine', title: '', description: '', color: '#5865f2', image: '', thumbnail: '', footer: '', product_ids: [] });
++const blankV = () => ({ id: '', name: 'Nova vitrine', title: '', description: '', color: '#D4AF37', image: '', thumbnail: '', footer: '', product_ids: [] });
+ let VS = blankV(), VSL = [], CHN = { ok: false, channels: [] };
+ 
+ /* ---------- Nova loja (modal) ---------- */
+@@ -42,11 +42,12 @@
+ /* ---------- Vitrine Builder ---------- */
+ const chOpts = () => CHN.channels.map(c => `<option value=${c.id}>#${esc(c.name)}</option>`).join('');
+ async function vit() {
++  if (!SID) return $('#m').innerHTML = '<p>Crie uma loja primeiro (＋ Loja).</p>';
+   [P, VSL, CHN] = await Promise.all([api('/products'), api('/showcases'), api('/channels')]);
+   VS = blankV();
+   $('#m').innerHTML = `${CHN.ok ? '' : `<p style="color:#faa61a">⚠️ ${esc(CHN.error)}</p>`}<div class=vb><div>
+   <div class=f><div><label>Vitrine salva</label><select id=vsel onchange="vload(this.value)"><option value="">➕ Nova vitrine</option>${VSL.map(v => `<option value=${v.id}>#${v.id} ${esc(v.name)}</option>`).join('')}</select></div><div><label>Nome interno</label><input id=vn oninput=rd()></div></div>
+-  <label>Título</label><input id=vt oninput=rd()><label>Descrição (Enter = quebra de linha • **negrito** • *itálico*)</label><textarea id=vd rows=6 oninput=rd()></textarea>
++  <label>Título</label><input id=vt oninput=rd()><label>Descrição (Enter = quebra de linha • **negrito** • *itálico*) <span id=vdc></span></label><textarea id=vd rows=6 oninput=rd()></textarea>
+   <div class=f><div><label>Cor</label><input id=vc type=color oninput=rd()></div><div><label>Rodapé</label><input id=vf oninput=rd()></div></div>
+   <div class=f><div><label>Imagem grande</label><input id=vi oninput=rd() placeholder="URL ou envie →"><input type=file accept="image/*" onchange="upv('vi',this)"></div>
+   <div><label>Miniatura</label><input id=vth oninput=rd() placeholder="URL ou envie →"><input type=file accept="image/*" onchange="upv('vth',this)"></div></div>
+@@ -68,6 +69,7 @@
+ function vload(id) { const v = VSL.find(x => x.id == id); VS = v ? { ...v, product_ids: JSON.parse(v.product_ids || '[]') } : blankV(); vfill(); }
+ function rd() {
+   VS.name = $('#vn').value; VS.title = $('#vt').value; VS.description = $('#vd').value; VS.color = $('#vc').value; VS.footer = $('#vf').value; VS.image = $('#vi').value; VS.thumbnail = $('#vth').value;
++  { const dc = $('#vdc'); dc.textContent = ' ' + VS.description.length + '/4096'; dc.style.color = VS.description.length > 4096 ? 'var(--er)' : ''; }
+   VS.product_ids = [...document.querySelectorAll('#vp input:checked')].map(x => +x.value);
+   const ps = P.filter(p => VS.product_ids.includes(p.id)), st = ST.find(s => s.id == SID), d = JSON.parse(st?.dm_json || '{}');
+   const emb = `<div class=de style="border-left-color:${esc(VS.color)}">${VS.thumbnail ? `<img class=dth src="${esc(VS.thumbnail)}">` : ''}${VS.title ? `<div class=dt>${mdx(VS.title)}</div>` : ''}<div class=dd>${mdx(VS.description) || '<i style=opacity:.5>sem descrição</i>'}</div>${VS.image ? `<img class=dimg src="${esc(VS.image)}">` : ''}${VS.footer ? `<div class=dft>${esc(VS.footer)}</div>` : ''}</div>`;
+@@ -82,7 +84,7 @@
+ function upv(id, inp) { const f = inp.files[0]; if (!f) return; const r = new FileReader(); r.onload = async () => { const j = await api('/upload', 'POST', { data: r.result }); if (j.url) { $('#' + id).value = j.url; rd(); } }; r.readAsDataURL(f); }
+ async function saveV(msg) {
+   rd();
+-  if (VS.id) await api('/showcases/' + VS.id, 'PUT', VS); else { const r = await api('/showcases', 'POST', VS); if (!r.id) return 0; VS.id = r.id; VSL = await api('/showcases'); $('#vsel').innerHTML = `<option value="">➕ Nova vitrine</option>` + VSL.map(v => `<option value=${v.id}>#${v.id} ${esc(v.name)}</option>`).join(''); $('#vsel').value = VS.id; }
++  if (VS.id) { const u = await api('/showcases/' + VS.id, 'PUT', VS); if (u.error) return 0; } else { const r = await api('/showcases', 'POST', VS); if (!r.id) return 0; VS.id = r.id; VSL = await api('/showcases'); $('#vsel').innerHTML = `<option value="">➕ Nova vitrine</option>` + VSL.map(v => `<option value=${v.id}>#${v.id} ${esc(v.name)}</option>`).join(''); $('#vsel').value = VS.id; }
+   if (msg) tr('💾 Vitrine salva.'); return VS.id;
+ }
+ function delV() { if (VS.id && confirm('Excluir vitrine?')) api('/showcases/' + VS.id, 'DELETE').then(vit); }
+@@ -96,5 +98,7 @@
+ }
+ async function testPix() {
+   const r = await api('/test/pix', 'POST', { product_id: $('#tp').value, coupon: $('#tcp').value }); if (r.error) return tr('❌ ' + esc(r.error));
+-  tr(`✅ Token do Mercado Pago OK — Pix de <b>${brl(r.amount)}</b> gerado.<br><img src="data:image/png;base64,${r.qr_base64}" style="width:180px;background:#fff;padding:6px;border-radius:8px;margin:8px 0"><br><textarea rows=3 readonly onclick=this.select()>${esc(r.qr)}</textarea><br><small>⚠️ Só teste de geração: se alguém pagar, o dinheiro entra mas nada é entregue.</small>`);
++  tr(`✅ Token do Mercado Pago OK — Pix de <b>${brl(r.amount)}</b> gerado.<br><img src="data:image/png;base64,${r.qr_base64}" style="width:180px;background:#fff;padding:6px;border-radius:8px;margin:8px 0"><br><textarea id=pxc rows=3 readonly onclick=this.select()>${esc(r.qr)}</textarea><br><button class="b s" onclick="navigator.clipboard.writeText($('#pxc').value).then(()=>alert('Pix copiado!'))">📋 Copiar Pix</button><br><small>⚠️ Só teste de geração: se alguém pagar, o dinheiro entra mas nada é entregue.</small>`);
+ }
++
++addEventListener('unhandledrejection', e => { if (e.reason !== 0) alert('Falha de conexão/erro: ' + (e.reason?.message || e.reason)); });
+--- prev/public/index.html	2026-12-06 20:46:42.063506446 +0000
++++ loja/public/index.html	2026-12-06 20:46:42.117760270 +0000
+@@ -1,21 +1,21 @@
+-<!DOCTYPE html><html lang="pt-br"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Painel</title>
++<!DOCTYPE html><html lang="pt-br"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Vértice Store • Painel</title>
+ <style>
+-:root{--bg:#0f1115;--card:#181b22;--bd:#262a34;--tx:#e8eaf0;--mt:#8b91a1;--ac:#5865f2;--ok:#2ecc71;--er:#e74c3c}
++:root{--bg:#0B0B0F;--card:#14141A;--bd:#2a2a33;--tx:#F2F2F5;--mt:#9a9aa6;--ac:#D4AF37;--ok:#2ecc71;--er:#e74c3c}
+ *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px system-ui,sans-serif}
+ nav{display:flex;gap:6px;padding:10px;background:var(--card);border-bottom:1px solid var(--bd);flex-wrap:wrap;position:sticky;top:0;align-items:center;z-index:5}
+-nav button{background:none;border:0;color:var(--mt);padding:8px 12px;border-radius:8px;cursor:pointer;font-size:14px}nav button.on{background:var(--ac);color:#fff}
++nav button{background:none;border:0;color:var(--mt);padding:8px 12px;border-radius:8px;cursor:pointer;font-size:14px}nav button.on{background:var(--ac);color:#0B0B0F;font-weight:600}
+ main{padding:16px;max-width:1150px;margin:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:16px}
+ .card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px}.card b{display:block;font-size:22px;margin-top:6px}.card span{color:var(--mt)}
+ table{width:100%;border-collapse:collapse}th,td{padding:9px;text-align:left;border-bottom:1px solid var(--bd);vertical-align:top}th{color:var(--mt);font-weight:500}.scroll{overflow-x:auto}
+ input,textarea,select{background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:9px;border-radius:8px;width:100%}
+ .f{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-bottom:10px}.f label{color:var(--mt);font-size:12px;display:block;margin-bottom:3px}
+-.b{background:var(--ac);color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer}.b.s{background:#2a2f3a}.b.d{background:var(--er)}.b.g{background:var(--ok)}
++.b{background:var(--ac);color:#0B0B0F;font-weight:600;border:0;padding:8px 14px;border-radius:8px;cursor:pointer}.b.s{background:#22222b;color:var(--tx);font-weight:400}.b.d{background:var(--er);color:#fff}.b.g{background:var(--ok);color:#fff}
+ .tag{padding:2px 8px;border-radius:99px;font-size:12px}.paid,.active{background:#1d4d33}.pending{background:#5a4a14}.cancelled,.failed,.suspended,.expired{background:#4d1d1d}
+ #login{max-width:320px;margin:20vh auto;display:grid;gap:10px}h2,h3{margin:14px 0 10px}.chk{display:inline-flex;gap:4px;align-items:center;margin-right:10px;width:auto}.chk input{width:auto}
+ .dm{display:grid;grid-template-columns:150px 70px 1fr 1fr;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--bd)}img.th{height:40px;border-radius:6px}
+ </style></head><body>
+-<div id="login"><h2>🔐 Painel</h2><input id="pw" type="password" placeholder="Senha"><button class="b" onclick="login()">Entrar</button></div>
+-<div id="app" style="display:none"><nav>
++<div id="login"><h2>💎 Vértice Store</h2><input id="pw" type="password" placeholder="Senha"><button class="b" onclick="login()">Entrar</button></div>
++<div id="app" style="display:none"><nav><b style="color:var(--ac);padding:0 8px;letter-spacing:1px">💎 VÉRTICE</b>
+ <select id="sel" style="width:auto" onchange="setStore(this.value)"></select><button class="b s" onclick="newStore()">＋ Loja</button>
+ <button data-t="dash" class="on">📊 Dashboard</button><button data-t="cat">📂 Categorias</button><button data-t="prod">📦 Produtos</button><button data-t="est">🔑 Estoque</button><button data-t="cup">🎟️ Cupons</button><button data-t="ord">🧾 Pedidos</button><button data-t="cli">👥 Clientes</button><button data-t="dc">💬 Discord/DM</button><button data-t="vit">🎨 Vitrines</button><button data-t="fin">💰 Financeiro</button><button data-t="lojas">🏬 Lojas</button><button onclick="logout()" style="margin-left:auto">Sair</button></nav>
+ <main id="m"></main></div>
+@@ -25,11 +25,11 @@
+ const $=s=>document.querySelector(s),brl=n=>'R$ '+Number(n||0).toFixed(2).replace('.',','),dt=t=>t?new Date(t).toLocaleString('pt-BR'):'-',
+ esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ async function api(p,m='GET',b){const r=await fetch('/api'+p,{method:m,headers:{'Content-Type':'application/json',Authorization:'Bearer '+T,'X-Store':SID||''},body:b?JSON.stringify(b):undefined});
+- if(r.status==401){logout();throw 0}const j=await r.json();if(j.error&&r.status>=400)alert(j.error);return j}
++ if(r.status==401){logout();throw 0}const j=await r.json().catch(()=>({error:'Resposta inválida do servidor ('+r.status+')'}));if(j.error&&r.status>=400)alert(j.error);return j}
+ async function login(){const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('#pw').value})});
+  if(!r.ok)return alert('Senha errada');T=(await r.json()).token;localStorage.t=T;init()}
+ function logout(){localStorage.removeItem('t');location.reload()}
+-async function loadStores(){ST=await api('/stores');if(!ST.find(s=>s.id==SID))SID=ST[0]?.id;localStorage.sid=SID;
++async function loadStores(){ST=await api('/stores');if(!ST.find(s=>s.id==SID))SID=(ST.find(s=>/v[ée]rtice/i.test(s.name))||ST[0])?.id;localStorage.sid=SID;
+  $('#sel').innerHTML=ST.map(s=>`<option value="${s.id}" ${s.id==SID?'selected':''}>🏬 ${esc(s.name)}</option>`).join('')}
+ function setStore(v){SID=v;localStorage.sid=v;go(window.tab||'dash')}
+ async function init(){$('#login').style.display='none';$('#app').style.display='block';await loadStores();go('dash')}
+@@ -51,7 +51,7 @@
+  <div><label>Categoria</label><select id=pc><option value="">—</option>${C.map(c=>`<option value=${c.id}>${esc(c.name)}</option>`).join('')}</select></div>
+  <div><label>Tipo de estoque</label><select id=pm><option value=keys>Chaves/tokens (1 por venda)</option><option value=fixed>Entrega fixa (link/texto)</option></select></div>
+  <div><label>Estoque (fixa; vazio = ∞)</label><input id=ps type=number></div></div>
+- <div class=f><div><label>Descrição</label><textarea id=pd rows=3></textarea></div><div><label>Conteúdo entregue (entrega fixa / mensagem extra)</label><textarea id=pt rows=3></textarea></div>
++ <div class=f><div><label>Descrição (sem limite • Enter = quebra de linha)</label><textarea id=pd rows=8 style="resize:vertical;min-height:120px"></textarea></div><div><label>Conteúdo entregue (entrega fixa / mensagem extra)</label><textarea id=pt rows=3></textarea></div>
+  <div><label>Demonstração (texto)</label><textarea id=pdt rows=3></textarea></div></div>
+  <div class=f>${IMG('pi','Imagem do produto')}${IMG('pdi','Imagem da demonstração')}
+  <div><label>DM "pagamento aprovado" neste produto</label><select id=pda><option value="">Herdar da loja</option><option value=on>Ligada</option><option value=off>Desligada</option></select></div>
+@@ -60,8 +60,10 @@
+  <div class="card scroll"><table><tr><th>ID</th><th></th><th>Nome</th><th>Preço</th><th>Estoque</th><th>On</th><th></th></tr>${P.map(x=>`<tr><td>${x.id}</td><td>${x.image?`<img class=th src="${esc(x.image)}">`:''}</td><td>${esc(x.name)}<br><small style=color:var(--mt)>${x.mode}</small></td><td>${brl(x.price)}</td><td>${x.estoque<0?'∞':x.estoque}</td><td>${x.active?'🟢':'⚪'}</td>
+  <td><button class="b s" onclick="editP(${x.id})">Editar</button> <button class="b s" onclick="togP(${x.id})">On/Off</button> <button class="b d" onclick="delP(${x.id})">X</button></td></tr>`).join('')}</table></div>`}
+  if(t=='est'){P=await api('/products');m.innerHTML=`<h2>Estoque (chaves/tokens)</h2><div class=f><select id=ep onchange=loadK()>${P.filter(p=>p.mode=='keys').map(p=>`<option value=${p.id}>#${p.id} ${esc(p.name)} (${p.estoque})</option>`).join('')}</select></div><div id=kk></div><p style=color:var(--mt)>Produtos de tipo "Chaves" aparecem aqui. Adicionar chaves a um produto já o converte.</p>`;loadK()}
+- if(t=='cup'){const c=await api('/coupons');m.innerHTML=`<h2>Novo cupom</h2><div class=f><input id=cc placeholder="CÓDIGO"><input id=cp type=number placeholder="% desconto"><input id=cu type=number placeholder="Usos (vazio = ∞)"></div><button class=b onclick="addCp()">Criar</button><br><br>
+- <div class="card scroll"><table><tr><th>Código</th><th>%</th><th>Usos</th><th></th></tr>${c.map(x=>`<tr><td>${esc(x.code)}</td><td>${x.percent}%</td><td>${x.uses_left<0?'∞':x.uses_left}</td><td><button class="b d" onclick="delCp('${esc(x.code)}')">X</button></td></tr>`).join('')}</table></div>`}
++ if(t=='cup'){const [c,pp]=await Promise.all([api('/coupons'),api('/products')]);m.innerHTML=`<h2>Novo cupom</h2><div class=f><input id=cc placeholder="CÓDIGO (3-20: A-Z 0-9)"><input id=cp type=number min=1 max=100 step=0.01 placeholder="% desconto"><input id=cu type=number min=1 placeholder="Usos totais (vazio = ∞)"></div>
++ <label style=color:var(--mt)>Vale para (nenhum marcado = todos os produtos)</label><div class=card style="max-height:180px;overflow:auto">${pp.map(p=>`<label class=chk style="display:flex;color:var(--tx);margin:3px 0"><input type=checkbox class=cpp value=${p.id}> ${esc(p.name)}</label>`).join('')||'Sem produtos.'}</div><br>
++ <button class=b onclick="addCp()">Criar</button> <small style=color:var(--mt)>1 cupom por pedido • cada usuário usa o mesmo cupom só 1 vez.</small><br><br>
++ <div class="card scroll"><table><tr><th>Código</th><th>%</th><th>Usos</th><th>Produtos</th><th></th></tr>${c.map(x=>{const ids=JSON.parse(x.product_ids||'[]');return `<tr><td>${esc(x.code)}</td><td>${x.percent}%</td><td>${x.uses_left<0?'∞':x.uses_left}</td><td>${ids.length?ids.map(i=>esc(pp.find(p=>p.id==i)?.name||'#'+i)).join(', '):'Todos'}</td><td><button class="b d" onclick="delCp('${esc(x.code)}')">X</button></td></tr>`}).join('')}</table></div>`}
+  if(t=='ord'){const o=await api('/orders');m.innerHTML=`<div class="card scroll"><table><tr><th>#</th><th>Cliente</th><th>Itens</th><th>Valor</th><th>Status</th><th>Entrega</th><th>Data</th><th></th></tr>${o.map(x=>`<tr><td>${x.id}</td><td>${esc(x.username)}<br><small style=color:var(--mt)>${x.user_id}</small></td><td>${esc(x.product_name)}<br><small>${esc(x.coupon||'')}</small></td><td>${brl(x.amount)}</td>
+  <td><span class="tag ${x.status}">${x.status}</span></td><td>${x.status=='paid'?(x.delivered?'✅':'⚠️'):'-'}</td><td>${dt(x.created_at)}</td><td>${x.status=='paid'?`<button class="b s" onclick="rs(${x.id})">Reenviar</button>`:x.status=='pending'?`<button class="b g" onclick="ap(${x.id})">Aprovar</button>`:''}</td></tr>`).join('')}</table></div>`}
+  if(t=='cli'){const c=await api('/customers');m.innerHTML=`<div class="card scroll"><table><tr><th>Cliente</th><th>ID</th><th>Compras</th><th>Total</th><th>Última</th></tr>${c.map(x=>`<tr><td>${esc(x.username)}</td><td>${x.user_id}</td><td>${x.compras}</td><td>${brl(x.total)}</td><td>${dt(x.ultima)}</td></tr>`).join('')}</table></div>`}
+@@ -70,13 +72,13 @@
+  <textarea id=mx rows=3 placeholder="Mensagem"></textarea><br><br><button class=b onclick="dm()">Enviar DM</button>`;fillD()}
+ }
+ /* categorias */
+-async function saveC(){const b={name:$('#cn').value,emoji:$('#ce').value,image:$('#ci').value},id=$('#cid').value;await api('/categories'+(id?'/'+id:''),id?'PUT':'POST',b);go('cat')}
++async function saveC(){const b={name:$('#cn').value,emoji:$('#ce').value,image:$('#ci').value},id=$('#cid').value;const r=await api('/categories'+(id?'/'+id:''),id?'PUT':'POST',b);if(!r.error)go('cat')}
+ function editC(id){const x=C.find(c=>c.id==id);$('#cid').value=id;$('#cn').value=x.name;$('#ce').value=x.emoji;$('#ci').value=x.image;scrollTo(0,0)}
+ function delC(id){confirm('Remover?')&&api('/categories/'+id,'DELETE').then(()=>go('cat'))}
+ /* produtos */
+ function dmOv(a,d){const o={};if(a)o.approved={on:a=='on'};if(d)o.delivered={on:d=='on'};return JSON.stringify(o)}
+ async function saveP(){const id=$('#pid').value,b={name:$('#pn').value,price:$('#pp').value,category_id:$('#pc').value,mode:$('#pm').value,stock:$('#ps').value,description:$('#pd').value,content:$('#pt').value,demo_text:$('#pdt').value,cost:$('#pcst').value,image:$('#pi').value,demo_image:$('#pdi').value,dm_json:dmOv($('#pda').value,$('#pdd').value)};
+- if(id){b.active=P.find(p=>p.id==id).active;await api('/products/'+id,'PUT',b)}else await api('/products','POST',b);go('prod')}
++ const r=id?(b.active=P.find(p=>p.id==id).active,await api('/products/'+id,'PUT',b)):await api('/products','POST',b);if(!r.error)go('prod')}
+ function editP(id){const x=P.find(p=>p.id==id),o=JSON.parse(x.dm_json||'{}');$('#pid').value=id;$('#pn').value=x.name;$('#pp').value=x.price;$('#pcst').value=x.cost||'';$('#pc').value=x.category_id||'';$('#pm').value=x.mode;$('#ps').value=x.stock<0?'':x.stock;
+  $('#pd').value=x.description;$('#pt').value=x.content;$('#pdt').value=x.demo_text;$('#pi').value=x.image;$('#pdi').value=x.demo_image;$('#pda').value=o.approved?(o.approved.on?'on':'off'):'';$('#pdd').value=o.delivered?(o.delivered.on?'on':'off'):'';scrollTo(0,0)}
+ function togP(id){const x=P.find(p=>p.id==id);api('/products/'+id,'PUT',{...x,active:!x.active}).then(()=>go('prod'))}
+@@ -87,7 +89,7 @@
+ async function addK(id){const r=await api('/keys','POST',{product_id:id,text:$('#kt').value});alert((r.added||0)+' chaves adicionadas');go('est')}
+ function delK(id){api('/keys/'+id,'DELETE').then(loadK)}
+ /* cupons / pedidos */
+-async function addCp(){await api('/coupons','POST',{code:$('#cc').value,percent:$('#cp').value,uses:$('#cu').value});go('cup')}
++async function addCp(){const r=await api('/coupons','POST',{code:$('#cc').value,percent:$('#cp').value,uses:$('#cu').value,product_ids:[...document.querySelectorAll('.cpp:checked')].map(x=>+x.value)});if(r.ok)go('cup')}
+ function delCp(c){api('/coupons/'+c,'DELETE').then(()=>go('cup'))}
+ async function rs(id){const r=await api('/orders/'+id+'/resend','POST');alert(r.ok?'Entregue!':'Não chegou (DM fechada/sem fallback)');go('ord')}
+ function ap(id){confirm('Aprovar manualmente e entregar?')&&api('/orders/'+id+'/approve','POST').then(()=>go('ord'))}
