@@ -1,0 +1,128 @@
+<!DOCTYPE html><html lang="pt-br"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Painel</title>
+<style>
+:root{--bg:#0f1115;--card:#181b22;--bd:#262a34;--tx:#e8eaf0;--mt:#8b91a1;--ac:#5865f2;--ok:#2ecc71;--er:#e74c3c}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:14px system-ui,sans-serif}
+nav{display:flex;gap:6px;padding:10px;background:var(--card);border-bottom:1px solid var(--bd);flex-wrap:wrap;position:sticky;top:0;align-items:center;z-index:5}
+nav button{background:none;border:0;color:var(--mt);padding:8px 12px;border-radius:8px;cursor:pointer;font-size:14px}nav button.on{background:var(--ac);color:#fff}
+main{padding:16px;max-width:1150px;margin:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:16px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px}.card b{display:block;font-size:22px;margin-top:6px}.card span{color:var(--mt)}
+table{width:100%;border-collapse:collapse}th,td{padding:9px;text-align:left;border-bottom:1px solid var(--bd);vertical-align:top}th{color:var(--mt);font-weight:500}.scroll{overflow-x:auto}
+input,textarea,select{background:var(--bg);border:1px solid var(--bd);color:var(--tx);padding:9px;border-radius:8px;width:100%}
+.f{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:8px;margin-bottom:10px}.f label{color:var(--mt);font-size:12px;display:block;margin-bottom:3px}
+.b{background:var(--ac);color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer}.b.s{background:#2a2f3a}.b.d{background:var(--er)}.b.g{background:var(--ok)}
+.tag{padding:2px 8px;border-radius:99px;font-size:12px}.paid,.active{background:#1d4d33}.pending{background:#5a4a14}.cancelled,.failed,.suspended,.expired{background:#4d1d1d}
+#login{max-width:320px;margin:20vh auto;display:grid;gap:10px}h2,h3{margin:14px 0 10px}.chk{display:inline-flex;gap:4px;align-items:center;margin-right:10px;width:auto}.chk input{width:auto}
+.dm{display:grid;grid-template-columns:150px 70px 1fr 1fr;gap:8px;align-items:center;padding:6px 0;border-bottom:1px solid var(--bd)}img.th{height:40px;border-radius:6px}
+</style></head><body>
+<div id="login"><h2>🔐 Painel</h2><input id="pw" type="password" placeholder="Senha"><button class="b" onclick="login()">Entrar</button></div>
+<div id="app" style="display:none"><nav>
+<select id="sel" style="width:auto" onchange="setStore(this.value)"></select>
+<button data-t="dash" class="on">📊 Dashboard</button><button data-t="cat">📂 Categorias</button><button data-t="prod">📦 Produtos</button><button data-t="est">🔑 Estoque</button><button data-t="cup">🎟️ Cupons</button><button data-t="ord">🧾 Pedidos</button><button data-t="cli">👥 Clientes</button><button data-t="dc">💬 Discord/DM</button><button data-t="fin">💰 Financeiro</button><button data-t="lojas">🏬 Lojas</button><button onclick="logout()" style="margin-left:auto">Sair</button></nav>
+<main id="m"></main></div>
+<script>
+let T=localStorage.t,SID=localStorage.sid,ST=[],P=[],C=[],EV=['payment_created','approved','delivered','support'];
+const EVN={payment_created:'Ao gerar pagamento',approved:'Ao aprovar pagamento',delivered:'Ao entregar produto',support:'Suporte / manual'};
+const $=s=>document.querySelector(s),brl=n=>'R$ '+Number(n||0).toFixed(2).replace('.',','),dt=t=>t?new Date(t).toLocaleString('pt-BR'):'-',
+esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function api(p,m='GET',b){const r=await fetch('/api'+p,{method:m,headers:{'Content-Type':'application/json',Authorization:'Bearer '+T,'X-Store':SID||''},body:b?JSON.stringify(b):undefined});
+ if(r.status==401){logout();throw 0}const j=await r.json();if(j.error&&r.status>=400)alert(j.error);return j}
+async function login(){const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('#pw').value})});
+ if(!r.ok)return alert('Senha errada');T=(await r.json()).token;localStorage.t=T;init()}
+function logout(){localStorage.removeItem('t');location.reload()}
+async function loadStores(){ST=await api('/stores');if(!ST.find(s=>s.id==SID))SID=ST[0]?.id;localStorage.sid=SID;
+ $('#sel').innerHTML=ST.map(s=>`<option value="${s.id}" ${s.id==SID?'selected':''}>🏬 ${esc(s.name)}</option>`).join('')}
+function setStore(v){SID=v;localStorage.sid=v;go(window.tab||'dash')}
+async function init(){$('#login').style.display='none';$('#app').style.display='block';await loadStores();go('dash')}
+document.addEventListener('click',e=>{const t=e.target.dataset?.t;if(t)go(t)});
+function up(id,inp){const f=inp.files[0];if(!f)return;const r=new FileReader();r.onload=async()=>{const j=await api('/upload','POST',{data:r.result});if(j.url)$('#'+id).value=j.url};r.readAsDataURL(f)}
+const IMG=(id,l)=>`<div><label>${l}</label><input id=${id} placeholder="URL ou envie →"><input type=file accept="image/*" onchange="up('${id}',this)"></div>`;
+async function go(t){window.tab=t;document.querySelectorAll('nav button[data-t]').forEach(b=>b.classList.toggle('on',b.dataset.t==t));const m=$('#m');
+ if(t=='lojas')return lojas();
+ if(t=='fin')return fin();
+ if(!SID){m.innerHTML='<p>Crie uma loja na aba 🏬 Lojas.</p>';return}
+ if(t=='dash'){const s=await api('/stats'),st=ST.find(x=>x.id==SID);m.innerHTML=`<p>Licença: <span class="tag ${st.license_status}">${st.license_status}</span> ${st.license_until?'até '+dt(st.license_until):''} • Token MP: ${st.mp_set?'✅':'❌ não configurado'}</p><div class=grid>
+ <div class=card><span>Total</span><b>${brl(s.total)}</b></div><div class=card><span>Hoje</span><b>${brl(s.hoje)}</b></div><div class=card><span>30 dias</span><b>${brl(s.mes)}</b></div>
+ <div class=card><span>Vendas</span><b>${s.vendas}</b></div><div class=card><span>Pendentes</span><b>${s.pendentes}</b></div><div class=card><span>Clientes</span><b>${s.clientes}</b></div></div>`}
+ if(t=='cat'){C=await api('/categories');m.innerHTML=`<h2>Categoria</h2><input type=hidden id=cid><div class=f><div><label>Nome</label><input id=cn></div><div><label>Emoji</label><input id=ce></div>${IMG('ci','Imagem')}</div>
+ <button class=b onclick="saveC()">Salvar</button><br><br><div class="card scroll"><table><tr><th>ID</th><th>Nome</th><th></th></tr>${C.map(x=>`<tr><td>${x.id}</td><td>${esc(x.emoji)} ${esc(x.name)}</td><td><button class="b s" onclick="editC(${x.id})">Editar</button> <button class="b d" onclick="delC(${x.id})">X</button></td></tr>`).join('')}</table></div>`}
+ if(t=='prod'){[P,C]=await Promise.all([api('/products'),api('/categories')]);m.innerHTML=`<h2>Produto</h2><input type=hidden id=pid><div class=f>
+ <div><label>Nome</label><input id=pn></div><div><label>Preço</label><input id=pp type=number step=0.01></div><div><label>Custo unitário (p/ lucro)</label><input id=pcst type=number step=0.01></div>
+ <div><label>Categoria</label><select id=pc><option value="">—</option>${C.map(c=>`<option value=${c.id}>${esc(c.name)}</option>`).join('')}</select></div>
+ <div><label>Tipo de estoque</label><select id=pm><option value=keys>Chaves/tokens (1 por venda)</option><option value=fixed>Entrega fixa (link/texto)</option></select></div>
+ <div><label>Estoque (fixa; vazio = ∞)</label><input id=ps type=number></div></div>
+ <div class=f><div><label>Descrição</label><textarea id=pd rows=3></textarea></div><div><label>Conteúdo entregue (entrega fixa / mensagem extra)</label><textarea id=pt rows=3></textarea></div>
+ <div><label>Demonstração (texto)</label><textarea id=pdt rows=3></textarea></div></div>
+ <div class=f>${IMG('pi','Imagem do produto')}${IMG('pdi','Imagem da demonstração')}
+ <div><label>DM "pagamento aprovado" neste produto</label><select id=pda><option value="">Herdar da loja</option><option value=on>Ligada</option><option value=off>Desligada</option></select></div>
+ <div><label>DM "entrega" neste produto</label><select id=pdd><option value="">Herdar da loja</option><option value=on>Ligada</option><option value=off>Desligada (vai p/ ticket/canal)</option></select></div></div>
+ <button class=b onclick="saveP()">Salvar produto</button> <button class="b s" onclick="go('prod')">Limpar</button><br><br>
+ <div class="card scroll"><table><tr><th>ID</th><th></th><th>Nome</th><th>Preço</th><th>Estoque</th><th>On</th><th></th></tr>${P.map(x=>`<tr><td>${x.id}</td><td>${x.image?`<img class=th src="${esc(x.image)}">`:''}</td><td>${esc(x.name)}<br><small style=color:var(--mt)>${x.mode}</small></td><td>${brl(x.price)}</td><td>${x.estoque<0?'∞':x.estoque}</td><td>${x.active?'🟢':'⚪'}</td>
+ <td><button class="b s" onclick="editP(${x.id})">Editar</button> <button class="b s" onclick="togP(${x.id})">On/Off</button> <button class="b d" onclick="delP(${x.id})">X</button></td></tr>`).join('')}</table></div>`}
+ if(t=='est'){P=await api('/products');m.innerHTML=`<h2>Estoque (chaves/tokens)</h2><div class=f><select id=ep onchange=loadK()>${P.filter(p=>p.mode=='keys').map(p=>`<option value=${p.id}>#${p.id} ${esc(p.name)} (${p.estoque})</option>`).join('')}</select></div><div id=kk></div><p style=color:var(--mt)>Produtos de tipo "Chaves" aparecem aqui. Adicionar chaves a um produto já o converte.</p>`;loadK()}
+ if(t=='cup'){const c=await api('/coupons');m.innerHTML=`<h2>Novo cupom</h2><div class=f><input id=cc placeholder="CÓDIGO"><input id=cp type=number placeholder="% desconto"><input id=cu type=number placeholder="Usos (vazio = ∞)"></div><button class=b onclick="addCp()">Criar</button><br><br>
+ <div class="card scroll"><table><tr><th>Código</th><th>%</th><th>Usos</th><th></th></tr>${c.map(x=>`<tr><td>${esc(x.code)}</td><td>${x.percent}%</td><td>${x.uses_left<0?'∞':x.uses_left}</td><td><button class="b d" onclick="delCp('${esc(x.code)}')">X</button></td></tr>`).join('')}</table></div>`}
+ if(t=='ord'){const o=await api('/orders');m.innerHTML=`<div class="card scroll"><table><tr><th>#</th><th>Cliente</th><th>Itens</th><th>Valor</th><th>Status</th><th>Entrega</th><th>Data</th><th></th></tr>${o.map(x=>`<tr><td>${x.id}</td><td>${esc(x.username)}<br><small style=color:var(--mt)>${x.user_id}</small></td><td>${esc(x.product_name)}<br><small>${esc(x.coupon||'')}</small></td><td>${brl(x.amount)}</td>
+ <td><span class="tag ${x.status}">${x.status}</span></td><td>${x.status=='paid'?(x.delivered?'✅':'⚠️'):'-'}</td><td>${dt(x.created_at)}</td><td>${x.status=='paid'?`<button class="b s" onclick="rs(${x.id})">Reenviar</button>`:x.status=='pending'?`<button class="b g" onclick="ap(${x.id})">Aprovar</button>`:''}</td></tr>`).join('')}</table></div>`}
+ if(t=='cli'){const c=await api('/customers');m.innerHTML=`<div class="card scroll"><table><tr><th>Cliente</th><th>ID</th><th>Compras</th><th>Total</th><th>Última</th></tr>${c.map(x=>`<tr><td>${esc(x.username)}</td><td>${x.user_id}</td><td>${x.compras}</td><td>${brl(x.total)}</td><td>${dt(x.ultima)}</td></tr>`).join('')}</table></div>`}
+ if(t=='dc'){[P,C]=await Promise.all([api('/products'),api('/categories')]);m.innerHTML=`<h2>Postar painel no Discord</h2><div class=f><select id=dt onchange=fillD()><option value=product>Painel de produto</option><option value=category>Painel de categoria</option></select><select id=di></select><input id=ch placeholder="ID do canal"></div><button class=b onclick="post()">Postar</button>
+ <h2>📨 Disparo manual / suporte</h2><div class=f><div><label>Alvos</label>${['buyer:Comprador','owner:Dono','staff:Staff','custom:IDs'].map(x=>`<label class=chk><input type=checkbox class=mt value=${x.split(':')[0]}>${x.split(':')[1]}</label>`).join('')}</div><input id=mo placeholder="ID do pedido (p/ comprador)"><input id=mc placeholder="IDs (separe por vírgula)"></div>
+ <textarea id=mx rows=3 placeholder="Mensagem"></textarea><br><br><button class=b onclick="dm()">Enviar DM</button>`;fillD()}
+}
+/* categorias */
+async function saveC(){const b={name:$('#cn').value,emoji:$('#ce').value,image:$('#ci').value},id=$('#cid').value;await api('/categories'+(id?'/'+id:''),id?'PUT':'POST',b);go('cat')}
+function editC(id){const x=C.find(c=>c.id==id);$('#cid').value=id;$('#cn').value=x.name;$('#ce').value=x.emoji;$('#ci').value=x.image;scrollTo(0,0)}
+function delC(id){confirm('Remover?')&&api('/categories/'+id,'DELETE').then(()=>go('cat'))}
+/* produtos */
+function dmOv(a,d){const o={};if(a)o.approved={on:a=='on'};if(d)o.delivered={on:d=='on'};return JSON.stringify(o)}
+async function saveP(){const id=$('#pid').value,b={name:$('#pn').value,price:$('#pp').value,category_id:$('#pc').value,mode:$('#pm').value,stock:$('#ps').value,description:$('#pd').value,content:$('#pt').value,demo_text:$('#pdt').value,cost:$('#pcst').value,image:$('#pi').value,demo_image:$('#pdi').value,dm_json:dmOv($('#pda').value,$('#pdd').value)};
+ if(id){b.active=P.find(p=>p.id==id).active;await api('/products/'+id,'PUT',b)}else await api('/products','POST',b);go('prod')}
+function editP(id){const x=P.find(p=>p.id==id),o=JSON.parse(x.dm_json||'{}');$('#pid').value=id;$('#pn').value=x.name;$('#pp').value=x.price;$('#pcst').value=x.cost||'';$('#pc').value=x.category_id||'';$('#pm').value=x.mode;$('#ps').value=x.stock<0?'':x.stock;
+ $('#pd').value=x.description;$('#pt').value=x.content;$('#pdt').value=x.demo_text;$('#pi').value=x.image;$('#pdi').value=x.demo_image;$('#pda').value=o.approved?(o.approved.on?'on':'off'):'';$('#pdd').value=o.delivered?(o.delivered.on?'on':'off'):'';scrollTo(0,0)}
+function togP(id){const x=P.find(p=>p.id==id);api('/products/'+id,'PUT',{...x,active:!x.active}).then(()=>go('prod'))}
+function delP(id){confirm('Remover?')&&api('/products/'+id,'DELETE').then(()=>go('prod'))}
+/* chaves */
+async function loadK(){const id=$('#ep')?.value;if(!id){$('#kk').innerHTML='';return}const k=await api('/keys/'+id);
+ $('#kk').innerHTML=`<p>Disponíveis: <b>${k.freeCount}</b> • Vendidas: <b>${k.sold}</b></p><textarea id=kt rows=5 placeholder="Uma chave/token por linha"></textarea><br><br><button class=b onclick="addK(${id})">Adicionar</button><br><br><div class="card scroll"><table>${k.free.map(x=>`<tr><td><code>${esc(x.value)}</code></td><td><button class="b d" onclick="delK(${x.id})">X</button></td></tr>`).join('')}</table></div>`}
+async function addK(id){const r=await api('/keys','POST',{product_id:id,text:$('#kt').value});alert((r.added||0)+' chaves adicionadas');go('est')}
+function delK(id){api('/keys/'+id,'DELETE').then(loadK)}
+/* cupons / pedidos */
+async function addCp(){await api('/coupons','POST',{code:$('#cc').value,percent:$('#cp').value,uses:$('#cu').value});go('cup')}
+function delCp(c){api('/coupons/'+c,'DELETE').then(()=>go('cup'))}
+async function rs(id){const r=await api('/orders/'+id+'/resend','POST');alert(r.ok?'Entregue!':'Não chegou (DM fechada/sem fallback)');go('ord')}
+function ap(id){confirm('Aprovar manualmente e entregar?')&&api('/orders/'+id+'/approve','POST').then(()=>go('ord'))}
+/* discord / dm */
+function fillD(){const t=$('#dt').value;$('#di').innerHTML=(t=='product'?P:C).map(x=>`<option value=${x.id}>#${x.id} ${esc(x.name)}</option>`).join('')}
+async function post(){const r=await api('/post','POST',{type:$('#dt').value,id:$('#di').value,channelId:$('#ch').value});alert(r.ok?'Postado!':'Erro: confira o canal (deve ser do servidor desta loja) e se há produtos')}
+async function dm(){const t=[...document.querySelectorAll('.mt:checked')].map(x=>x.value);const r=await api('/dm','POST',{targets:t,order_id:$('#mo').value,custom:$('#mc').value,text:$('#mx').value});if(!r.error)alert(`Enviados ${r.sent}/${r.total}`)}
+/* lojas */
+function lojas(){const m=$('#m');m.innerHTML=`<h2>Lojas</h2><div class="card scroll"><table><tr><th>ID</th><th>Nome</th><th>Servidor</th><th>Licença</th><th>Token MP</th><th></th></tr>${ST.map(s=>`<tr><td>${s.id}</td><td>${esc(s.name)}</td><td>${esc(s.guild_id||'-')}</td><td><span class="tag ${s.license_status}">${s.license_status}</span></td><td>${s.mp_set?'✅':'❌'}</td><td><button class="b s" onclick="editS(${s.id})">Editar</button></td></tr>`).join('')}</table></div>
+ <h3>Dados da loja</h3><input type=hidden id=sid><div class=f><div><label>Nome</label><input id=sn></div><div><label>ID do servidor (guild_id)</label><input id=sg></div><div><label>ID do dono</label><input id=so></div><div><label>IDs da staff (vírgula)</label><input id=ss></div>
+ <div><label>Token Mercado Pago (vazio = manter)</label><input id=sm type=password></div><div><label>Licença</label><select id=sl><option value=active>Ativa</option><option value=suspended>Suspensa</option><option value=expired>Expirada</option></select></div>
+ <div><label>Licença válida até</label><input id=su type=date></div><div><label>Taxa Mercado Pago % (lucro)</label><input id=sfee type=number step=0.01></div><div><label>Canal de logs (ID)</label><input id=sc></div><div><label>Cargo cliente (ID)</label><input id=sr></div></div>
+ <h3>DM fechada — fallback</h3><div class=f><div><label>Modo</label><select id=sf><option value=channel>Botão "Receber entrega" no canal</option><option value=ticket>Ticket privado</option><option value=none>Nenhum</option></select></div><div><label>Canal do fallback (ID)</label><input id=sx></div><div><label>Categoria dos tickets (ID)</label><input id=st></div></div>
+ <h3>Seletor de DM por evento</h3><div class=card>${EV.map(e=>`<div class=dm><b>${EVN[e]}</b><label class=chk><input type=checkbox id=${e}_on>DM</label><div>${['buyer:Comprador','owner:Dono','staff:Staff','custom:IDs'].map(x=>`<label class=chk><input type=checkbox class="t_${e}" value=${x.split(':')[0]}>${x.split(':')[1]}</label>`).join('')}</div><input id=${e}_c placeholder="IDs personalizados"></div>`).join('')}</div><br>
+ <button class=b onclick="saveS()">Salvar loja</button> <button class="b s" onclick="lojas()">Nova loja</button>`}
+function editS(id){const s=ST.find(x=>x.id==id),d=JSON.parse(s.dm_json||'{}');$('#sid').value=id;$('#sn').value=s.name;$('#sg').value=s.guild_id||'';$('#so').value=s.owner_id;$('#ss').value=s.staff_ids;$('#sl').value=s.license_status;
+ $('#su').value=s.license_until?new Date(s.license_until).toISOString().slice(0,10):'';$('#sfee').value=s.fee_percent;$('#sc').value=s.log_channel;$('#sr').value=s.customer_role;$('#sf').value=s.fallback;$('#sx').value=s.fallback_channel;$('#st').value=s.ticket_category;
+ const DEF={payment_created:{on:false,targets:['owner']},approved:{on:true,targets:['owner']},delivered:{on:true,targets:['buyer']},support:{on:true,targets:['owner']}};
+ EV.forEach(e=>{const c={...DEF[e],...(d[e]||{})};$('#'+e+'_on').checked=c.on;document.querySelectorAll('.t_'+e).forEach(x=>x.checked=(c.targets||[]).includes(x.value));$('#'+e+'_c').value=c.custom||''});scrollTo(0,document.body.scrollHeight)}
+async function saveS(){const dm={};EV.forEach(e=>dm[e]={on:$('#'+e+'_on').checked,targets:[...document.querySelectorAll('.t_'+e+':checked')].map(x=>x.value),custom:$('#'+e+'_c').value});
+ const b={name:$('#sn').value,guild_id:$('#sg').value,owner_id:$('#so').value,staff_ids:$('#ss').value,mp_token:$('#sm').value,license_status:$('#sl').value,license_until:$('#su').value?new Date($('#su').value+'T23:59:59').getTime():null,
+ fee_percent:$('#sfee').value,log_channel:$('#sc').value,customer_role:$('#sr').value,fallback:$('#sf').value,fallback_channel:$('#sx').value,ticket_category:$('#st').value,dm_json:dm},id=$('#sid').value;
+ const r=await api('/stores'+(id?'/'+id:''),id?'PUT':'POST',b);if(r.error)return;await loadStores();lojas()}
+/* financeiro */
+let FF={store:'all',from:'',to:'',group:'day',status:'paid'};
+async function fin(){const m=$('#m');if(!FF.from){const d=new Date();FF.to=d.toISOString().slice(0,10);d.setDate(d.getDate()-29);FF.from=d.toISOString().slice(0,10)}
+ const q=`store=${FF.store}&from=${FF.from}&to=${FF.to}&group=${FF.group}`,[r,o]=await Promise.all([api('/finance?'+q),api('/finance/orders?'+q+'&status='+FF.status)]);
+ const mx=Math.max(1,...r.series.map(x=>x.gross)),K=(l,v,c)=>`<div class=card><span>${l}</span><b ${c?`style="color:var(--${c})"`:''}>${v}</b></div>`;
+ m.innerHTML=`<div class=f><div><label>Loja</label><select onchange="FF.store=this.value;fin()"><option value=all>Todas as lojas</option>${ST.map(s=>`<option value=${s.id} ${FF.store==s.id?'selected':''}>${esc(s.name)}</option>`).join('')}</select></div>
+ <div><label>De</label><input type=date value=${FF.from} onchange="FF.from=this.value;fin()"></div><div><label>Até</label><input type=date value=${FF.to} onchange="FF.to=this.value;fin()"></div>
+ <div><label>Agrupar</label><select onchange="FF.group=this.value;fin()"><option value=day ${FF.group=='day'?'selected':''}>Por dia</option><option value=month ${FF.group=='month'?'selected':''}>Por mês</option></select></div>
+ <div><label>Status (histórico)</label><select onchange="FF.status=this.value;fin()">${['paid','pending','cancelled','all'].map(s=>`<option ${FF.status==s?'selected':''}>${s}</option>`).join('')}</select></div></div>
+ <div class=grid>${K('Faturamento bruto',brl(r.gross))}${K('Taxas Mercado Pago','-'+brl(r.fee))}${K('Custos',"-"+brl(r.cost))}${K('Lucro líquido',brl(r.net),'ok')}${K('Vendas',r.n)}${K('Ticket médio',brl(r.avg))}${K('Pendentes',`${r.pending.n} (${brl(r.pending.t)})`)}</div>
+ <div class=card><span>Vendas por período <small>(azul = bruto, verde = lucro)</small></span><div style="display:flex;gap:3px;align-items:flex-end;height:160px;margin-top:10px">${r.series.map(x=>`<div title="${x.d}: ${brl(x.gross)} • lucro ${brl(x.net)} • ${x.n} vendas" style="flex:1;min-width:6px;height:100%;display:flex;flex-direction:column;justify-content:flex-end"><div style="height:${x.gross/mx*100}%;background:var(--ac);border-radius:3px 3px 0 0;position:relative"><div style="position:absolute;bottom:0;left:0;right:0;height:${x.gross?Math.max(0,x.net)/x.gross*100:0}%;background:var(--ok);border-radius:3px 3px 0 0"></div></div></div>`).join('')||'<span>Sem vendas no período.</span>'}</div>
+ <div style="display:flex;justify-content:space-between;color:var(--mt);font-size:12px"><span>${r.series[0]?.d||''}</span><span>${r.series.at(-1)?.d||''}</span></div></div><br>
+ <h3>Por loja</h3><div class="card scroll"><table><tr><th>Loja</th><th>Vendas</th><th>Bruto</th><th>Lucro líquido</th><th>Ticket médio</th></tr>${r.stores.map(s=>`<tr><td>${esc(s.name)}</td><td>${s.n}</td><td>${brl(s.gross)}</td><td>${brl(s.net)}</td><td>${brl(s.gross/s.n)}</td></tr>`).join('')}</table></div>
+ <h3>Histórico de pedidos</h3><div class="card scroll"><table><tr><th>#</th><th>Loja</th><th>Cliente</th><th>Itens</th><th>Bruto</th><th>Líquido</th><th>Status</th><th>Data</th></tr>${o.map(x=>`<tr><td>${x.id}</td><td>${esc(x.store_name)}</td><td>${esc(x.username)}</td><td>${esc(x.product_name)}</td><td>${brl(x.amount)}</td><td>${x.status=='paid'?brl(x.net):'-'}</td><td><span class="tag ${x.status}">${x.status}</span></td><td>${dt(x.created_at)}</td></tr>`).join('')}</table></div>`}
+if(T)init();
+</script></body></html>
