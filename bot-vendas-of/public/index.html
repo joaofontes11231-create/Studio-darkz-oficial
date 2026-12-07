@@ -1,0 +1,28 @@
+<!DOCTYPE html><html lang="pt-br"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vértice Store — Painel</title>
+<link rel="stylesheet" href="brand.css">
+</head><body>
+<div id="login" hidden>
+  <form class="card lbox" data-form="login" autocomplete="off">
+    <div class="logo">◆</div><h1>Vértice Store</h1><p class="mt">Acesse o painel da sua loja</p>
+    <label>Senha</label><input id="pw" name="password" type="password" required autofocus>
+    <details><summary>Sou dono de uma loja (não superadmin)</summary>
+      <label>ID do servidor (guild_id)</label><input name="guild_id" inputmode="numeric" placeholder="123456789012345678"></details>
+    <div id="lerr" class="err"></div>
+    <button class="b wide">Entrar</button>
+  </form>
+</div>
+<div id="app" hidden>
+  <aside id="side">
+    <div class="brand"><span class="logo">◆</span><b>Vértice Store</b></div>
+    <label class="side-l">Loja ativa</label>
+    <select id="sw" aria-label="Loja"></select>
+    <nav id="nav"></nav>
+    <div class="side-f"><span id="who"></span><button class="b s sm" data-act="logout">Sair</button></div>
+  </aside>
+  <main><header id="top"></header><div id="m"></div></main>
+</div>
+<dialog id="dlg"></dialog>
+<div id="toasts" aria-live="polite"></div>
+<script src="app2.js"></script>
+</body></html>
